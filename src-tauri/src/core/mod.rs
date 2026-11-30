@@ -181,3 +181,6 @@ impl NodeState {
 pub mod deterministic_executor;
 pub mod execution_model;
 pub mod power_guard;
+pub mod node_evidence_decision_v1;
+pub mod node_evidence_inventory_v1;
+pub mod node_local_collection_v1;

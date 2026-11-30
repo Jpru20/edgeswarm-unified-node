@@ -7,7 +7,7 @@ use crate::core::{
         fetch_model_recommendation_v1, provision_recommendation_v1, set_model_download_stage_v1,
     },
     production_heartbeat::ProductionHeartbeatV1,
-    production_inference::ProductionLlamaClient,
+    production_inference::{ProductionLlamaClient, ProductionInferenceResult},
     production_task_http::{
         poll_once, poll_once_with_limit, read_auth, send_heartbeat,
         send_stream_frame_with_retry, send_task_progress_with_retry,
@@ -412,6 +412,42 @@ fn failure_payload_with_diagnostics_v176(
     Ok(envelope)
 }
 
+fn buffered_answer_first_eligible_v1(
+    task: &TaskEnvelope,
+    active_model: Option<&str>,
+    active_capability: Option<&str>,
+) -> bool {
+    let Some(contract) = task.tool_contract.as_ref()
+        else { return false; };
+
+    let Some(plan) = contract.node_owned_retrieval_v1.as_ref()
+        else { return false; };
+
+    plan.version == "node-owned-retrieval-v1"
+        && contract.stage.as_deref() == Some("required")
+        && (
+            (plan.request_class.as_deref()==Some("lookup") &&
+             plan.answer_shape.as_deref()==Some("single_fact"))
+            ||
+            (std::env::var("SWARM_NODE_COLLECTION_NATIVE_V1")
+                .ok().as_deref()==Some("1") &&
+             crate::core::node_local_collection_v1::
+                LocalCollectionPlan::parse(
+                    &plan.information_requirements.join("\n")
+                ).is_some())
+        )
+        && task_adaptive_progress_reporting_v1(task)
+        && !task_realtime_neural_streaming_v1(task)
+        && task.dynamic_funding_v176.is_none()
+        && task.selected_context_v1.is_none()
+        && task.company_model.is_none()
+        && task.vision_input.is_none()
+        && active_model.is_some()
+        && task.selected_model.as_deref() == active_model
+        && active_capability.is_some()
+        && task.required_model.as_deref() == active_capability
+}
+
 fn build_task_submit_payload(
     task: &TaskEnvelope,
     policy_prompt: &str,
@@ -432,6 +468,7 @@ fn build_task_submit_payload(
     funding_execution_id_v176: &str,
     funding_stop_v176: &Arc<AtomicBool>,
     prestarted_funding_v176: Option<&crate::core::dynamic_funding_v176::FundingSessionV176>,
+    accepted_answer_v1: Option<ProductionInferenceResult>,
 ) -> Result<Value, String> {
     let deterministic_result_v176 = if task.dynamic_funding_v176.is_none() {
         deterministic_executor::execute(task)
@@ -565,7 +602,17 @@ fn build_task_submit_payload(
         );
     }
 
-    let inference_result = if task.dynamic_funding_v176.is_some() {
+    let inference_result = if let Some(result) = accepted_answer_v1 {
+        if !buffered_answer_first_eligible_v1(
+            task, active_selected_model, active_capability
+        ) || result.finish_reason.as_deref() != Some("stop") {
+            Err("node_owned_candidate_reuse_not_supported".into())
+        } else {
+            println!("NODE_OWNED_ACCEPTED_ANSWER_REUSED=true");
+            println!("SECOND_ANSWER_INFERENCE=false");
+            Ok(result)
+        }
+    } else if task.dynamic_funding_v176.is_some() {
         (|| {
             if !adaptive_execution_v1 || !stream_neural || vision_required_v171 ||
                 effective_max_output_tokens_v1.is_some() || on_chunk.is_none() {
@@ -1642,6 +1689,7 @@ let mut stream_callback_v1 =
 let mut execution_task_v1 =
     task.clone();
 
+let mut accepted_answer_v1: Option<ProductionInferenceResult> = None;
 let mut retrieval_telemetry_v176: Option<Value> = None;
 let mut tool_execution_json_v1:
     Option<String> = None;
@@ -1683,12 +1731,41 @@ if let Err(reason) = &retrieval_funding_v176 {
 if node_web_retrieval_required_v1 && node_web_retrieval_error_v1.is_none() {
     match llama.as_ref() {
         Some(llama_client_v1) => {
+            let enabled = buffered_answer_first_eligible_v1(
+                &task, active_selected_model.as_deref(),
+                active_capability.as_deref());
+
+            let mut candidate_runner = |prompt: &str| {
+                if stop.load(Ordering::Acquire) {
+                    return Err("node_stopping".into());
+                }
+
+                let ceiling = task.execution_contract.as_ref()
+                    .and_then(|c| c.absolute_ceiling_ms)
+                    .unwrap_or(900000).min(900000);
+
+                let remaining = ceiling.checked_sub(
+                    execution_started_v1.elapsed().as_millis() as u64
+                ).filter(|n| *n > 0)
+                    .ok_or("node_owned_execution_deadline")?;
+
+                let mut buffer_only = |_: &str| {};
+
+                llama_client_v1.execute_customer_v176(
+                    prompt, &task.prompt,
+                    effective_output_budget_v176(&task,true),
+                    true, Some(remaining), None,
+                    Some(&mut buffer_only), None
+                )
+            };
+
             match prepare_node_web_retrieval_v1(
                 &task,
                 llama_client_v1,
                 &auth.access_token,
                 &provider_email_for_task_v1,
                 &hardware,
+                if enabled { Some(&mut candidate_runner) } else { None },
             ) {
                 Ok(Some(prepared_v1)) => {
                     println!(
@@ -1699,6 +1776,7 @@ if node_web_retrieval_required_v1 && node_web_retrieval_error_v1.is_none() {
                     );
 
                     println!("RETRIEVAL_TELEMETRY_V176={}", prepared_v1.telemetry_v176);
+                    accepted_answer_v1 = prepared_v1.accepted_answer_v1;
                     retrieval_telemetry_v176 = Some(prepared_v1.telemetry_v176);
                     execution_task_v1.prompt =
                         prepared_v1.prompt;
@@ -1828,6 +1906,8 @@ let prepared_vision_assets_v1 =
         None
     };
 
+let buffered_answer_reused_v1 = accepted_answer_v1.is_some();
+
 let mut submit_payload =
     if node_web_retrieval_error_v1.is_some()
         || selected_context_error_v1
@@ -1872,6 +1952,7 @@ let mut submit_payload =
             },
             &auth, &execution_id_v1, &stop,
             retrieval_funding_v176.as_ref().ok().and_then(|s| s.as_ref()),
+            accepted_answer_v1.take(),
         )?
     };
 
@@ -1937,6 +2018,22 @@ if let Some(tool_execution_json_v1) =
     println!(
         "NODE_WEB_RETRIEVAL_LEDGER_SIGNED=true"
     );
+}
+
+if buffered_answer_reused_v1 &&
+    submit_payload.pointer("/payload/status").and_then(Value::as_str)
+        == Some("success")
+{
+    if let Some(raw) = submit_payload.pointer("/payload/aiOutput")
+        .and_then(Value::as_str)
+    {
+        if let Ok(envelope) = serde_json::from_str::<Value>(raw) {
+            if let Some(answer) = envelope.get("response").and_then(Value::as_str) {
+                stream_callback_v1(answer);
+                println!("ACCEPTED_ANSWER_PROGRESS_REPORTED=true");
+            }
+        }
+    }
 }
 
 drop(stream_callback_v1);
@@ -4794,5 +4891,95 @@ mod idle_model_migration_tests_v177 {
         let mut new = old.clone();
         new.allowed_max_tokens = 2048;
         assert!(!compatible_registry_refresh_v177(&[old], &[new], &[certified()]));
+    }
+}
+
+#[cfg(test)]
+mod answer_first_handoff_tests_v1 {
+    use super::*;
+
+    fn fixture_task() -> TaskEnvelope {
+        serde_json::from_value(json!({
+            "taskId":42,
+            "prompt":"Explain fold=1",
+            "requiredModel":"Neural-Inference-7B",
+            "selectedModel":"gemma4:e4b",
+            "executionContract":{
+                "version":"adaptive-execution-v1",
+                "progressReporting":true,
+                "absoluteCeilingMs":900000
+            },
+            "toolContract":{
+                "stage":"required",
+                "nodeOwnedRetrievalV1":{
+                    "version":"node-owned-retrieval-v1",
+                    "informationRequirements":["Meaning of fold=1"],
+                    "reasoningProfile":"standard",
+                    "requestClass":"lookup",
+                    "answerShape":"single_fact"
+                }
+            }
+        })).unwrap()
+    }
+
+    #[test]
+    fn accepted_answer_is_signed_without_second_inference() {
+        let task = fixture_task();
+        let raw = json!({
+            "response":"The offset after the transition is used [1]."
+        }).to_string();
+        let result = ProductionInferenceResult {
+            ai_output:raw.clone(),
+            latency_ms:1000,
+            input_tokens:500,
+            output_tokens:40,
+            tokens_per_second:40.0,
+            prompt_eval_ms:Some(200),
+            generation_ms:Some(800),
+            max_tokens:0,
+            finish_reason:Some("stop".into()),
+            token_count_method:"runtime-reported",
+            runtime_telemetry_v176:Default::default(),
+        };
+
+        let llama = ProductionLlamaClient::new("http://127.0.0.1:1").unwrap();
+        let key = format!("{:064x}",1);
+        let hardware = "a".repeat(64);
+        let auth = crate::core::production_task_http::LocalAuth {
+            provider_email:"test@example.invalid".into(),
+            access_token:String::new(),
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let payload = build_task_submit_payload(
+            &task,&task.prompt,Some(&llama),None,
+            &auth.provider_email,"worker",&hardware,&key,
+            Some("gemma4:e4b"),Some("Neural-Inference-7B"),
+            Some("llama.cpp"),"metal",true,None,
+            &auth,"fixture-execution",&stop,None,Some(result)
+        ).unwrap();
+
+        assert_eq!(payload["payload"]["status"],"success");
+        assert_eq!(payload["payload"]["aiOutput"].as_str(),Some(raw.as_str()));
+        assert_eq!(payload["payload"]["output_tokens"],40);
+        assert_eq!(payload["payload"]["signature"].as_str().unwrap().len(),132);
+    }
+
+    #[test]
+    fn answer_first_preserves_execution_boundaries() {
+        let mut task = fixture_task();
+
+        let eligible = |t:&TaskEnvelope| buffered_answer_first_eligible_v1(
+            t,Some("gemma4:e4b"),Some("Neural-Inference-7B")
+        );
+
+        assert!(eligible(&task));
+
+        task.dynamic_funding_v176 = Some(json!({"protocol":"dynamic-funding-v176"}));
+        assert!(!eligible(&task));
+        task.dynamic_funding_v176 = None;
+
+        task.execution_contract.as_mut().unwrap().progress_reporting = Some(false);
+        assert!(!eligible(&task));
     }
 }
