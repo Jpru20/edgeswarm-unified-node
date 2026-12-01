@@ -200,6 +200,7 @@ pub struct ProductionLlamaClient {
     http: Client,
     base_url: String,
     context_v176: std::sync::Arc<std::sync::OnceLock<RuntimeContextV176>>,
+    reasoning_support_v180: std::sync::Arc<std::sync::OnceLock<bool>>,
 }
 
 // ADAPTIVE_INFERENCE_TIMEOUT_V1
@@ -249,6 +250,44 @@ fn select_generation_policy_v176(
     }
 }
 
+fn direct_reasoning_eligible_v180(
+    request: &str,
+    grounded: bool,
+) -> bool {
+    let p = request.to_lowercase();
+
+    // Preserve reasoning for complex or explicitly analytical work.
+    if [
+        "code", "programming", "debug", "algorithm",
+        "mathematical", "proof", "equation", "research",
+        "analyze", "analyse", "compare", "trade-offs",
+        "diagnose", "step by step", "think carefully",
+        "reasoning", "think deeply", "complex",
+        "medical", "legal", "financial"
+    ].iter().any(|term| p.contains(term)) {
+        return false;
+    }
+
+    if grounded && [
+        "find", "list", "recommend", "suggest",
+        "ideas", "what is", "who is", "when is",
+        "where is", "how many", "how much"
+    ].iter().any(|term| p.contains(term)) {
+        return true;
+    }
+
+    [
+        "extract ", "format ", "convert ",
+        "reformat ", "translate "
+    ].iter().any(|term| p.trim_start().starts_with(term))
+}
+
+fn apply_direct_reasoning_v180(body: &mut Value) {
+    body["reasoning_effort"] = json!("none");
+    body["chat_template_kwargs"] =
+        json!({"enable_thinking":false});
+}
+
 impl ProductionLlamaClient {
     pub fn new(base_url: impl Into<String>) -> Result<Self, String> {
         let http = Client::builder()
@@ -261,6 +300,30 @@ impl ProductionLlamaClient {
             http,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             context_v176: Default::default(),
+            reasoning_support_v180: Default::default(),
+        })
+    }
+
+    fn adaptive_reasoning_supported_v180(&self) -> bool {
+        if std::env::var("SWARM_ADAPTIVE_REASONING_V1")
+            .ok().as_deref().map_or(!cfg!(any(target_os="windows", target_os="linux")), |v| v != "1") {
+            return false;
+        }
+
+        if !crate::core::swarm_token_context_v1::
+            is_loopback_runtime_v176(&self.base_url) {
+            return false;
+        }
+
+        *self.reasoning_support_v180.get_or_init(|| {
+            self.http.get(format!("{}/props",self.base_url))
+                .timeout(Duration::from_secs(3))
+                .send().ok()
+                .and_then(|r|r.error_for_status().ok())
+                .and_then(|r|r.json::<Value>().ok())
+                .and_then(|v|v["chat_template"].as_str()
+                    .map(|t|t.contains("enable_thinking")))
+                .unwrap_or(false)
         })
     }
 
@@ -426,6 +489,25 @@ impl ProductionLlamaClient {
             }
             funding.check()?;
             body["swarmFundingV176"] = funding.request();
+        }
+
+        if funding_v176.is_none() {
+
+        if let Some(original) = policy_prompt {
+            let grounded = prompt
+                .strip_prefix(original.trim())
+                .map(|s|s.trim_start().starts_with(
+                    "[EDGESWARM_RETRIEVAL_CONTEXT_V1]"))
+                .unwrap_or(false);
+
+            if direct_reasoning_eligible_v180(original,grounded)
+                && self.adaptive_reasoning_supported_v180() {
+                apply_direct_reasoning_v180(&mut body);
+                println!("NODE_REASONING_MODE_V180=direct");
+            } else {
+                println!("NODE_REASONING_MODE_V180=model_default");
+            }
+        }
         }
 
         if adaptive_execution && generation.mode == "json" {
@@ -829,6 +911,25 @@ impl ProductionLlamaClient {
             "stop": generation.stop,
             "stream": false
         });
+
+        if !planner_json && vision_assets.is_none() {
+
+        if let Some(original) = policy_prompt {
+            let grounded = prompt
+                .strip_prefix(original.trim())
+                .map(|s|s.trim_start().starts_with(
+                    "[EDGESWARM_RETRIEVAL_CONTEXT_V1]"))
+                .unwrap_or(false);
+
+            if direct_reasoning_eligible_v180(original,grounded)
+                && self.adaptive_reasoning_supported_v180() {
+                apply_direct_reasoning_v180(&mut body);
+                println!("NODE_REASONING_MODE_V180=direct");
+            } else {
+                println!("NODE_REASONING_MODE_V180=model_default");
+            }
+        }
+        }
 
         // JSON_CONSTRAINED_GENERATION_V1
         // Keep live customer execution aligned with certification:
@@ -1308,4 +1409,114 @@ mod runtime_failure_v176_tests {
         assert_eq!(d["code"],"runtime_http_error");
         assert!(d.get("excessTokens").is_none());
     }
+}
+
+#[cfg(test)]
+mod adaptive_reasoning_v180_tests {
+    use super::*;
+
+    #[test]
+    fn workload_selection() {
+        for prompt in [
+            "Find five date-night ideas.",
+            "What is the current population?",
+            "List the available events."
+        ] {
+            assert!(direct_reasoning_eligible_v180(prompt,true));
+        }
+
+        for prompt in [
+            "Write code for a distributed scheduler.",
+            "Debug this Python function.",
+            "Compare competing research findings.",
+            "Solve this complex mathematical problem.",
+            "Think carefully before recommending a solution."
+        ] {
+            assert!(!direct_reasoning_eligible_v180(prompt,true));
+        }
+
+        for streaming in [true,false] {
+            let mut body=json!({"max_tokens":3000,"stream":streaming});
+            apply_direct_reasoning_v180(&mut body);
+            assert_eq!(body["max_tokens"],3000);
+            assert_eq!(body["stream"],streaming);
+            assert_eq!(body["reasoning_effort"],"none");
+        }
+
+        println!("WORKLOAD_REASONING_SELECTION=PASS");
+        println!("EXISTING_OUTPUT_BUDGETS=PRESERVED");
+    }
+
+    #[test]
+    #[ignore]
+    fn stockholm_adaptive_reasoning() {
+        let request=fs::read_to_string(
+            "/tmp/swarm-original-collection-request.txt").unwrap();
+        let evidence=fs::read_to_string(format!(
+            "{}/swarm-autonomous-collection-v2.json",
+            std::env::var("HOME").unwrap())).unwrap();
+
+        let llama=ProductionLlamaClient::new(
+            "http://127.0.0.1:18082").unwrap();
+        llama.health_check().unwrap();
+
+        assert!(llama.adaptive_reasoning_supported_v180(),
+            "RUNTIME_THINKING_CONTROL_NOT_DETECTED");
+        assert!(direct_reasoning_eligible_v180(&request,true),
+            "DIRECT_MODE_NOT_SELECTED");
+
+        let prompt=format!(
+            "{}\n\n[EDGESWARM_RETRIEVAL_CONTEXT_V1]\n\
+             SOURCE-BACKED CANDIDATES:\n{}\n\
+             Preserve supported facts and links. \
+             Do not invent missing prices. \
+             Return the requested complete JSON only.",
+            request,evidence);
+
+        let mut callback=|_: &str| {};
+        let r=llama.execute_customer_v176(
+            &prompt,&request,Some(3000),true,Some(900000),
+            None,Some(&mut callback),None).unwrap();
+
+        println!("FIRST_CONTENT_MS={:?}",r.runtime_telemetry_v176.first_content_ms);
+        println!("TOTAL_MS={}",r.latency_ms);
+        println!("INPUT_TOKENS={}",r.input_tokens);
+        println!("OUTPUT_TOKENS={}",r.output_tokens);
+        println!("FINISH_REASON={:?}",r.finish_reason);
+        println!("ANSWER={}",r.ai_output);
+
+        assert_eq!(r.finish_reason.as_deref(),Some("stop"));
+        let mut answer:Value=serde_json::from_str(&r.ai_output).unwrap();
+        if let Some(s)=answer["response"].as_str() {
+            answer=serde_json::from_str(s).unwrap();
+        }
+        assert_eq!(answer["ideas"].as_array().unwrap().len(),5);
+        println!("JSON_COMPLETION=PASS");
+    }
+}
+
+#[test]
+#[ignore]
+fn adaptive_reasoning_code_replay_v180() {
+    let prompt = "Write Python code implementing merge_intervals(intervals). \
+        Merge overlapping closed intervals, handle empty input, \
+        nested intervals and unsorted input without mutating the input. \
+        Return valid JSON only with the key \"code\".";
+
+    assert!(!direct_reasoning_eligible_v180(prompt,false));
+
+    let llama=ProductionLlamaClient::new(
+        "http://127.0.0.1:18082").unwrap();
+    llama.health_check().unwrap();
+
+    let mut callback=|_: &str| {};
+    let r=llama.execute_customer_v176(
+        prompt,prompt,Some(3000),true,Some(900000),
+        None,Some(&mut callback),None).unwrap();
+
+    println!("TOTAL_MS={}",r.latency_ms);
+    println!("OUTPUT_TOKENS={}",r.output_tokens);
+    println!("FINISH_REASON={:?}",r.finish_reason);
+    println!("ANSWER={}",r.ai_output);
+    assert_eq!(r.finish_reason.as_deref(),Some("stop"));
 }

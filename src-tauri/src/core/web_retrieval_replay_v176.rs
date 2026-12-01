@@ -185,6 +185,8 @@ fn inference_replay_v176() {
         };
 
         sources.push(NodeWebSourceRecordV1 {
+            local_inventory_v1: None,
+            local_evidence_text_v1: None,
             selection_hint_v176: compactable.then(String::new),
             title: format!("Source {}",i+1),
             url: url.into(),
@@ -511,4 +513,80 @@ fn coverage_replay_v176() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "Fresh Stockholm source capture"]
+fn capture_stockholm_week_v1() {
+    let urls: Vec<String> = serde_json::from_str(
+        &env::var("SWARM_DATE_NIGHT_URLS").unwrap()
+    ).unwrap();
+
+    let started = Instant::now();
+    let mut sources = Vec::new();
+
+    for url in urls {
+        match fetch_native_web_text_v176(&url,SCRAPE_MAX_BODY_BYTES_V1) {
+            Ok((final_url,raw,mime)) => {
+                println!("FETCHED={final_url} BYTES={}",raw.len());
+                sources.push(serde_json::json!({
+                    "url":final_url,"original_url":url,"mime":mime,
+                    "raw_sha256":sha256_text_v1(&raw),"raw":raw
+                }));
+            }
+            Err(e)=>println!("FETCH_FAILED={url} REASON={e}")
+        }
+    }
+    assert!(!sources.is_empty(),"NO_FRESH_EVIDENCE");
+    let path=PathBuf::from(env::var("HOME").unwrap())
+        .join("swarm-date-night-20261130.json");
+    fs::write(&path,serde_json::to_vec(&serde_json::json!([
+        {"id":"current_events","sources":sources}
+    ])).unwrap()).unwrap();
+
+    println!("FETCH_MS={}",started.elapsed().as_millis());
+    println!("FRESH_FIXTURE={}",path.display());
+}
+
+#[test]
+#[ignore = "Isolated autonomous collection retrieval"]
+fn capture_collection_followups_v1() {
+    let urls: Vec<String> = serde_json::from_str(
+        &env::var("SWARM_COLLECTION_URLS").unwrap()
+    ).unwrap();
+
+    let started=Instant::now();
+    let mut rows=Vec::new();
+
+    for batch in urls.chunks(5) {
+        let handles=batch.iter().cloned().map(|url| {
+            std::thread::spawn(move || {
+                match fetch_native_web_text_v176(&url,SCRAPE_MAX_BODY_BYTES_V1) {
+                    Ok((final_url,raw,mime)) => {
+                        println!("FETCHED={final_url}");
+                        Some(serde_json::json!({
+                            "url":final_url,"original_url":url,"mime":mime,
+                            "raw_sha256":sha256_text_v1(&raw),"raw":raw
+                        }))
+                    }
+                    Err(e)=>{
+                        println!("FETCH_FAILED={url} REASON={e}");
+                        None
+                    }
+                }
+            })
+        }).collect::<Vec<_>>();
+
+        for h in handles {
+            if let Some(row)=h.join().unwrap() {
+                rows.push(row);
+            }
+        }
+    }
+
+    fs::write(env::var("SWARM_COLLECTION_CAPTURE").unwrap(),
+        serde_json::to_vec(&rows).unwrap()).unwrap();
+
+    println!("FETCH_WALL_MS={}",started.elapsed().as_millis());
+    println!("FETCHED_SOURCES={}",rows.len());
 }
