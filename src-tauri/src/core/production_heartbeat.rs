@@ -712,6 +712,15 @@ impl ProductionHeartbeatV1 {
             (*capability).to_string()
         })
         .chain(
+            if app_version=="1.8.0" &&
+                std::env::var("SWARM_NODE_OWNED_RETRIEVAL_V1")
+                    .ok().as_deref()==Some("1") {
+                Some("Web-Retrieval-Node-Owned-V1".to_string())
+            } else {
+                None
+            }
+        )
+        .chain(
             eligible_model_capabilities
                 .iter()
                 .cloned()

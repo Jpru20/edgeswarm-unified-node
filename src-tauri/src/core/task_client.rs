@@ -139,7 +139,25 @@ pub struct NodeInitialSearchV1 {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct NodeOwnedRetrievalContractV1 {
+    #[serde(default)]
+    pub attempt_version: Option<u64>,
+
+    pub version: String,
+    pub information_requirements: Vec<String>,
+    pub reasoning_profile: String,
+    #[serde(default)]
+    pub request_class: Option<String>,
+    #[serde(default)]
+    pub answer_shape: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NodeToolContractV1 {
+    #[serde(default)]
+    pub node_owned_retrieval_v1: Option<NodeOwnedRetrievalContractV1>,
+
     #[serde(default)]
     pub version: Option<String>,
 
