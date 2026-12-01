@@ -714,7 +714,7 @@ impl ProductionHeartbeatV1 {
         .chain(
             if app_version=="1.8.0" &&
                 std::env::var("SWARM_NODE_OWNED_RETRIEVAL_V1")
-                    .ok().as_deref()==Some("1") {
+                    .ok().as_deref().map_or(cfg!(target_os="windows"), |v| v == "1") {
                 Some("Web-Retrieval-Node-Owned-V1".to_string())
             } else {
                 None

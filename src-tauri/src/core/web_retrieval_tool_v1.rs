@@ -1307,7 +1307,7 @@ pub fn prepare_node_web_retrieval_v1(
     let local_collection_plan_v1 =
         if node_owned_request.is_some() &&
             env::var("SWARM_NODE_COLLECTION_NATIVE_V1")
-                .ok().as_deref()==Some("1")
+                .ok().as_deref().map_or(cfg!(target_os="windows"), |v| v == "1")
         {
             crate::core::node_local_collection_v1::
                 LocalCollectionPlan::parse(&task.prompt)

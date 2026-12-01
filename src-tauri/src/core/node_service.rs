@@ -430,7 +430,7 @@ fn buffered_answer_first_eligible_v1(
              plan.answer_shape.as_deref()==Some("single_fact"))
             ||
             (std::env::var("SWARM_NODE_COLLECTION_NATIVE_V1")
-                .ok().as_deref()==Some("1") &&
+                .ok().as_deref().map_or(cfg!(target_os="windows"), |v| v == "1") &&
              crate::core::node_local_collection_v1::
                 LocalCollectionPlan::parse(
                     &plan.information_requirements.join("\n")

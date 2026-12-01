@@ -306,7 +306,7 @@ impl ProductionLlamaClient {
 
     fn adaptive_reasoning_supported_v180(&self) -> bool {
         if std::env::var("SWARM_ADAPTIVE_REASONING_V1")
-            .ok().as_deref()!=Some("1") {
+            .ok().as_deref().map_or(!cfg!(target_os="windows"), |v| v != "1") {
             return false;
         }
 
