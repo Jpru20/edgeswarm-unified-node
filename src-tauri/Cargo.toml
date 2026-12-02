@@ -1,7 +1,7 @@
 [package]
 default-run = "edgeswarm-unified-node"
 name = "edgeswarm-unified-node"
-version = "1.8.0"
+version = "1.8.1"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -45,6 +45,14 @@ zeroize = "1"
 ctrlc = "3"
 fs2 = "0.4"
 
+
+[target.'cfg(target_os = "linux")'.dependencies]
+minisign-verify = "=0.2.5"
+
+[[bin]]
+name = "edgeswarm-linux-update-verify"
+path = "src/bin/edgeswarm_linux_update_verify.rs"
+required-features = ["release-helper-common"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }

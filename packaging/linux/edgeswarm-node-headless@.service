@@ -4,6 +4,7 @@ Wants=network-online.target
 After=network-online.target
 ConditionPathExists=/etc/edgeswarm-node/%i/node.env
 ConditionPathExists=/etc/edgeswarm-node/%i/wallet-password
+ConditionPathExists=!/var/lib/edgeswarm-node-update/request.json
 
 [Service]
 Type=simple

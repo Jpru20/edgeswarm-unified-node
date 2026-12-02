@@ -1059,7 +1059,7 @@ dependencies = [
 
 [[package]]
 name = "edgeswarm-unified-node"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "base64 0.22.1",
  "ctrlc",
@@ -1069,6 +1069,7 @@ dependencies = [
  "k256",
  "keyring",
  "libc",
+ "minisign-verify",
  "rand_core 0.6.4",
  "regex",
  "reqwest",

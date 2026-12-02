@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for Swarm Linux releases
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=6h
+RandomizedDelaySec=15min
+Unit=edgeswarm-node-updater.service
+
+[Install]
+WantedBy=timers.target

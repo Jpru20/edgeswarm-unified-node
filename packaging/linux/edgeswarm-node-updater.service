@@ -1,0 +1,12 @@
+[Unit]
+Description=Swarm Linux package update
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/python3 -I /usr/lib/edgeswarm-node/edgeswarm-linux-auto-update.py
+TimeoutStartSec=90min

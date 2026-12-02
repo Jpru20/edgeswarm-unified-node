@@ -2715,6 +2715,8 @@ pub fn run_node_service(
     stop: Arc<AtomicBool>,
     mut wallet_password: Zeroizing<String>,
 ) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    crate::core::linux_update_v181::ensure_start_allowed_v181(false)?;
     let auth_client = SupabaseAuthClient::from_env()?;
     auth_client.ensure_valid_session(true)?;
 
@@ -2746,6 +2748,8 @@ pub fn run_node_service(
     // actually validated/certified, then exits before wallet unlock,
     // runtime startup, or /get-jobs.
     if heartbeat_only {
+        #[cfg(target_os = "linux")]
+        crate::core::linux_update_v181::ensure_start_allowed_v181(true)?;
         let heartbeat = ProductionHeartbeatV1::from_node_state(
             &state,
             env!("CARGO_PKG_VERSION"),
@@ -3121,6 +3125,9 @@ pub fn run_node_service(
         .build()
         .map_err(|_| "backend_http_client_failed".to_string())?;
 
+    #[cfg(target_os = "linux")]
+    crate::core::linux_update_v181::wait_for_activation_v181(
+        &http, &auth_client, &mut auth, &base_heartbeat, &stop)?;
     let readiness_status = send_heartbeat(
         &http,
         &auth_client,
@@ -3139,6 +3146,8 @@ pub fn run_node_service(
         return Ok(());
     }
 
+    #[cfg(target_os = "linux")]
+    let mut next_linux_update_check_v181 = Instant::now();
     let mut last_idle_heartbeat = Instant::now();
     // Spread periodic network reads across devices, and do not restart a
     // runtime merely to refresh timestamps in its signed registry.
@@ -3507,6 +3516,31 @@ pub fn run_node_service(
         };
 
         if tasks_v1.is_empty() {
+            #[cfg(target_os = "linux")]
+            if Instant::now() >= next_linux_update_check_v181
+                && queued_claimed_tasks_v1.is_empty()
+                && !stop.load(Ordering::Acquire)
+                && !training_runtime_download_in_flight_v1.load(Ordering::Acquire)
+            {
+                next_linux_update_check_v181 = Instant::now() + Duration::from_secs(5);
+                match crate::core::linux_update_v181::maybe_drain_v181(
+                    &http, &auth_client, &mut auth, &hardware,
+                    &public_wallet.wallet_address, &base_heartbeat,
+                ) {
+                    Ok(Some(nonce)) => {
+                        println!("LINUX_UPDATE_DRAIN_GRANTED={nonce}");
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        println!("LINUX_UPDATE_DRAIN_DEFERRED={error}");
+                        // A lost permit response may have withdrawn the node.
+                        // Do not poll again until healthy readiness is restored.
+                        send_heartbeat(&http, &auth_client, &mut auth, &base_heartbeat)?;
+                        last_idle_heartbeat = Instant::now();
+                    }
+                }
+            }
             // A successful empty dispatch response and an empty local queue
             // establish local quiescence. W10's device lock separately checks
             // reserved work that has not yet reached this worker.
