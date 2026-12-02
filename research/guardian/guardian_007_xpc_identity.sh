@@ -29,7 +29,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 fail() { echo "RESEARCH_RESULT=INCONCLUSIVE"; echo "ERROR=$1"; echo "LOG_DIR=$dir"; echo "PRODUCTION_KEY_RELEASE=DENIED"; exit 1; }
-echo "GUARDIAN_007_VERSION=1"
+echo "GUARDIAN_007_VERSION=2"
 echo "SYNTHETIC_DATA_ONLY=true"
 echo "SYSTEM_SECURITY_SETTINGS_CHANGED=false"
 echo "USER_BOOTSTRAP_DOMAIN=$domain"
@@ -53,6 +53,12 @@ cat > "$dir/probe.c" <<'C'
 #include <unistd.h>
 #include <time.h>
 
+// Clear this explicit CPU allocation without depending on a platform-specific API.
+// This does not establish physical zeroization or erase copies held by XPC.
+static void logical_clear(void *p, size_t n) {
+    volatile unsigned char *v = p;
+    while (n--) *v++ = 0;
+}
 static void digest(const void *p, size_t n, char out[65]) {
     unsigned char hash[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(p, (CC_LONG)n, hash);
@@ -124,7 +130,7 @@ static int server(const char *service, const char *hash, int gated) {
                 arc4random_buf(marker, sizeof(marker));
                 digest(marker, sizeof(marker), hex);
                 xpc_dictionary_set_data(reply, "synthetic_marker", marker, sizeof(marker));
-                explicit_bzero(marker, sizeof(marker));
+                logical_clear(marker, sizeof(marker));
                 printf("ISSUED_CASE=%s MARKER_SHA256=%s\n", caseID, hex);
             }
             xpc_connection_send_message(peer, reply);
@@ -284,3 +290,4 @@ echo "GPU_MEMORY_CONFIDENTIALITY=UNVERIFIED"
 echo "SESSION_KEY_BINDING=NOT_TESTED"
 echo "PRODUCTION_KEY_RELEASE=DENIED"
 echo "LOG_DIR=$dir"
+
