@@ -1,0 +1,67 @@
+{
+  "experiment": "GUARDIAN_004",
+  "script_version": 1,
+  "reported_date": "2026-12-02",
+  "evidence_source": "User-pasted terminal output from the remote Mac; not independently executed by the assistant",
+  "source": {
+    "repository": "Jpru20/edgeswarm-unified-node",
+    "commit": "65d363e7bce95ada55efc5e5daf6bbfc0cf7bf98",
+    "path": "research/guardian/guardian_004_worker_isolation.sh",
+    "sha256": "05c66da544704dc606459094b91f0ec04752f7e06f1179836c4207376ffc6913",
+    "downloaded_bytes": 11639,
+    "reported_checksum_verification": "OK"
+  },
+  "conditions": {
+    "synthetic_data_only": true,
+    "system_security_settings_changed": false,
+    "sip_reported_enabled": true,
+    "script_euid": 501,
+    "worker_euid": 501,
+    "reader_euid": 0,
+    "test_mode": "ADMIN_READER_ONLY",
+    "same_user_reader_test": "SKIPPED_ADMIN_MODE",
+    "signing": "ADHOC_HARDENED_RUNTIME",
+    "signed_entitlements_verified": true,
+    "control_get_task_allow": true,
+    "protected_get_task_allow": "ABSENT",
+    "reader_debugger_entitlement": true,
+    "team_identifier": "NOT_SET",
+    "runtime_version_in_signature": "26.5.0",
+    "os_version_measured_in_this_run": null,
+    "signature_runtime_version_is_not_an_os_version_measurement": true
+  },
+  "tested_api": "task_for_pid_then_mach_vm_read_overwrite",
+  "control": {
+    "synthetic_bytes": 47,
+    "task_for_pid_kern_return": 0,
+    "vm_read_kern_return": 0,
+    "vm_read_bytes": 47,
+    "reader_process_exit": 0,
+    "target_still_running": true,
+    "outcome": "SYNTHETIC_READBACK_SUCCEEDED"
+  },
+  "protected": {
+    "synthetic_bytes": 47,
+    "task_for_pid_kern_return": 5,
+    "task_for_pid_message": "(os/kern) failure",
+    "reader_process_exit": 0,
+    "target_still_running": true,
+    "outcome": "TASK_PORT_DENIED"
+  },
+  "reported_result": {
+    "isolation_result": "OBSERVED_FOR_TESTED_API",
+    "macos_execution": "PERFORMED",
+    "gpu_context_isolation": "NOT_TESTED",
+    "gpu_code_attestation": "NOT_IMPLEMENTED",
+    "secure_model_loading": "NOT_IMPLEMENTED",
+    "owner_level_confidentiality": "UNVERIFIED",
+    "production_key_release": "DENIED"
+  },
+  "interpretation": {
+    "calibrated_process_access_denial_observed": true,
+    "direct_gpu_memory_protection_demonstrated": false,
+    "remote_worker_identity_demonstrated": false,
+    "inference_latency_measured_in_this_run": false,
+    "note": "The Guardian-002 timing lines preceding this run are from a different, earlier synthetic experiment. They are not Guardian-004 performance measurements."
+  }
+}
