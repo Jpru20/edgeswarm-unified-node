@@ -29,7 +29,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 fail() { echo "RESEARCH_RESULT=INCONCLUSIVE"; echo "ERROR=$1"; echo "LOG_DIR=$dir"; echo "PRODUCTION_KEY_RELEASE=DENIED"; exit 1; }
-echo "GUARDIAN_007_VERSION=2"
+echo "GUARDIAN_007_VERSION=3"
 echo "SYNTHETIC_DATA_ONLY=true"
 echo "SYSTEM_SECURITY_SETTINGS_CHANGED=false"
 echo "USER_BOOTSTRAP_DOMAIN=$domain"
@@ -215,8 +215,15 @@ other="$(cdhash "$dir/resigned")"
 echo "APPROVED_CDHASH=$pin"
 echo "RESIGNED_CDHASH=$other"
 req="cdhash H\"$pin\""
-/usr/bin/codesign --verify --strict -R "$req" "$dir/approved" || fail APPROVED_STATIC_REQUIREMENT_FAILED
-if /usr/bin/codesign --verify --strict -R "$req" "$dir/resigned" > "$dir/resigned.static.log" 2>&1; then fail RESIGNED_STATIC_REQUIREMENT_ACCEPTED; fi
+# The codesign CLI needs '=' for literal requirement text; the Security API does not.
+/usr/bin/codesign --verify --strict -R "=$req" "$dir/approved" || fail APPROVED_STATIC_REQUIREMENT_FAILED
+resigned_static_status=0
+/usr/bin/codesign --verify --strict -R "=$req" "$dir/resigned" > "$dir/resigned.static.log" 2>&1 || resigned_static_status=$?
+echo "RESIGNED_STATIC_REQUIREMENT_EXIT=$resigned_static_status"
+[[ "$resigned_static_status" == 3 ]] || {
+    cat "$dir/resigned.static.log"
+    fail RESIGNED_STATIC_REQUIREMENT_EXPECTED_MISMATCH_NOT_OBSERVED
+}
 echo "STATIC_PIN_CONTROL=PASS"
 echo "CLAIMED_CDHASH_IDENTICAL_FOR_BOTH=true"
 
