@@ -134,7 +134,39 @@ This belongs in an isolated research branch. It is not a production key-release 
 
 The initial artifact was authored and checked in a Linux environment. Shell syntax and the non-macOS guard were checked there. Independent review covered Objective-C/Metal API use, integer bounds, GPU/CPU synchronization, the outcome matrix, signing controls, identities, and cleanup.
 
-The initial artifact has **not been compiled or executed on macOS here**. Actual macOS compiler compatibility and runtime outcomes must be determined from the user's run. No expected result should be substituted for an observed result.
+### User-reported macOS execution on 2026-12-02
+
+The user subsequently supplied the complete Guardian-005 terminal output from macOS 26.3.2, build 25D2140, on an Apple M4. The downloaded script passed its SHA-256 check and compiled and executed successfully with the installed Xcode toolchain. This was the script at commit `af960ae155a573ff4bd9104a9bedd6063f219691`, SHA-256 `6951670abefee9d8894da8789c6c9b6654a7bc7f47faaa483615b0fe85c7c25b`.
+
+| Case | CPU reader or injected library | Correct GPU dispatches | Dispatch failures | Worker exit |
+|---|---|---:|---:|---:|
+| Re-signed read control | Root reader recovered the 47-byte CPU witness | 106 | 0 | 0 |
+| Strict read | Root reader denied a task port, kernel return 5 | 2 | 0 | 0 |
+| Injection control | Sentinel executed with matching worker PID | 5 | 0 | 0 |
+| Strict injection | No matching sentinel observed | 5 | 0 | 0 |
+
+Both calibrated outcomes were observed:
+
+```text
+CPU_PROCESS_READ_GATE=OBSERVED_WITH_METAL_WORKER
+TESTED_DYLD_INJECTION=BLOCKED_IN_STRICT_WORKER
+```
+
+All four workers remained ordinary-user processes. Only the two external readers ran as root. The signature and entitlement checks succeeded. All 118 tiny dispatches were correct. The cases ran for different durations, so their dispatch counts are not a throughput or latency comparison.
+
+The sanitized, machine-readable observation is [guardian_005_admin_observation.json](guardian_005_admin_observation.json). It records user-supplied evidence, not independent assistant execution or a certified platform guarantee. The assistant still has not executed this experiment on macOS directly.
+
+### Remaining research decision
+
+The next substantive boundary is authenticating the recipient of model secrets and excluding additional GPU inspection paths. Repeating the same successful process-read and DYLD controls does not settle those questions.
+
+On the current macOS 26.3.2 machine, ordinary Secure Enclave keys and Managed Device Attestation can establish useful key or device properties. The public mechanisms reviewed have not established the required remote binding to the approved Swarm worker. Apple documents the macOS App Attest route for macOS 27 and later. This is a scoped finding about reviewed interfaces, not an impossibility proof for all constructions.
+
+Public XPC code-signing requirements could test a separate local issuer-to-worker identity check. Such a result would still assume a trusted issuer and would not authenticate that issuer to a frontier lab. Apple also cautions that XPC peer requirements validate received messages; an outgoing request may reach an untrusted replacement before a reply is rejected. Any future handshake must avoid releasing a secret before authenticating the relevant received message. No XPC or remote-attestation result has been measured by Guardian-005.
+
+The remaining documented external Metal capture test available through the installed Xcode uses its GUI: launch the unchanged executable with GPU Frame Capture enabled, first calibrate against the debuggable control, then test the strict executable. Any recovered private-buffer contents must be independently identified. Changing the strict executable's signing policy to make capture work would test a different configuration. Availability of remote desktop access is not established by this terminal log.
+
+`gpucapture` and `gpudebug` were not found by `xcrun` in this run. Their absence is a tool-inventory result, not evidence that capture is impossible. No new Guardian-006 security result is claimed.
 
 ## Primary platform references
 
@@ -143,3 +175,9 @@ The initial artifact has **not been compiled or executed on macOS here**. Actual
 - [Apple: Allow DYLD environment variables entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.allow-dyld-environment-variables)
 - [Apple: Disable library validation entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.disable-library-validation)
 - [Apple: Inspecting code-signing entitlements, TN3125](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles)
+- [Apple: Secure your apps with App Attest, WWDC26](https://developer.apple.com/videos/play/wwdc2026/201/)
+- [Apple: Managed Device Attestation](https://support.apple.com/guide/security/managed-device-attestation-sec8a37b4cb2/web)
+- [Apple DTS: Validating the signature of an XPC process](https://developer.apple.com/forums/thread/681053)
+- [Apple DTS: Outgoing XPC message goes through to an untrusted peer](https://developer.apple.com/forums/thread/837286)
+- [Apple: Capturing a Metal workload in Xcode](https://developer.apple.com/documentation/xcode/capturing-a-metal-workload-in-xcode)
+- [Apple: Inspecting buffers](https://developer.apple.com/documentation/xcode/inspecting-buffers)
