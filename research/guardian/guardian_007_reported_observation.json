@@ -1,0 +1,128 @@
+{
+  "experiment": "GUARDIAN_007_LOCAL_XPC_RECIPIENT_IDENTITY",
+  "script_version": 3,
+  "evidence_origin": "USER_PROVIDED_TERMINAL_OUTPUT",
+  "report_received_date": "2026-12-03",
+  "execution_timestamp": null,
+  "assistant_executed_on_mac": false,
+  "source": {
+    "repository": "Jpru20/edgeswarm-unified-node",
+    "path": "research/guardian/guardian_007_xpc_identity.sh",
+    "commit": "e1b4edc216bc8ec0621fb982185832a200561da9",
+    "sha256": "7aa1dc45e50f2a0e517c6198d54a275c06e19b7c1f56957b2206866147d3803d",
+    "download_checksum_reported_ok": true
+  },
+  "environment": {
+    "product": "macOS",
+    "version": "26.3.2",
+    "build": "25D2140",
+    "sip_reported_enabled": true,
+    "bootstrap_domain_kind": "gui",
+    "system_security_settings_changed": false,
+    "synthetic_data_only": true
+  },
+  "static_controls": {
+    "approved_cdhash": "3088723ba6ac33e499bebee7c7ae3bff90a958f7",
+    "resigned_cdhash": "c07f8bda73883a8f4114c06e7cdfcf197c1f3e31",
+    "resigned_requirement_exit": 3,
+    "static_pin_control": "PASS",
+    "claimed_cdhash_identical_for_both": true
+  },
+  "cases": [
+    {
+      "name": "open_approved",
+      "client_result": "ISSUED",
+      "client_bytes": 32,
+      "client_exit": 0,
+      "identity_osstatus": 0,
+      "validity_osstatus": 0,
+      "requirement_osstatus": 0,
+      "broker_decision": "ISSUED",
+      "local_xpc_roundtrip_ms": 1.511,
+      "identity_check_ms": 1.213,
+      "client_marker_sha256": "3bd1ff6afa1425983a0dd53518a5a54ee742e119d5affab734d44e0cf90269d1",
+      "broker_marker_sha256": "3bd1ff6afa1425983a0dd53518a5a54ee742e119d5affab734d44e0cf90269d1",
+      "case_evidence": "PASS"
+    },
+    {
+      "name": "open_resigned",
+      "client_result": "ISSUED",
+      "client_bytes": 32,
+      "client_exit": 0,
+      "identity_osstatus": 0,
+      "validity_osstatus": 0,
+      "requirement_osstatus": -67050,
+      "broker_decision": "ISSUED",
+      "local_xpc_roundtrip_ms": 0.916,
+      "identity_check_ms": 0.727,
+      "client_marker_sha256": "c921e849c9f6818efda45a38305a36e5e654284acb98ecfc25775d14716e92e4",
+      "broker_marker_sha256": "c921e849c9f6818efda45a38305a36e5e654284acb98ecfc25775d14716e92e4",
+      "case_evidence": "PASS"
+    },
+    {
+      "name": "pinned_approved",
+      "client_result": "ISSUED",
+      "client_bytes": 32,
+      "client_exit": 0,
+      "identity_osstatus": 0,
+      "validity_osstatus": 0,
+      "requirement_osstatus": 0,
+      "broker_decision": "ISSUED",
+      "local_xpc_roundtrip_ms": 0.884,
+      "identity_check_ms": 0.609,
+      "client_marker_sha256": "18cc9b21dc13c688829fa5670c2c21d8070613b1f287288cf832ae8b99856b3c",
+      "broker_marker_sha256": "18cc9b21dc13c688829fa5670c2c21d8070613b1f287288cf832ae8b99856b3c",
+      "case_evidence": "PASS"
+    },
+    {
+      "name": "pinned_resigned",
+      "client_result": "DENIED_REQUIREMENT",
+      "client_bytes": 0,
+      "client_exit": 0,
+      "identity_osstatus": 0,
+      "validity_osstatus": 0,
+      "requirement_osstatus": -67050,
+      "broker_decision": "DENIED_REQUIREMENT",
+      "local_xpc_roundtrip_ms": 0.746,
+      "identity_check_ms": 0.621,
+      "client_marker_sha256": null,
+      "broker_marker_sha256": null,
+      "case_evidence": "PASS"
+    },
+    {
+      "name": "pinned_approved_after_denial",
+      "client_result": "ISSUED",
+      "client_bytes": 32,
+      "client_exit": 0,
+      "identity_osstatus": 0,
+      "validity_osstatus": 0,
+      "requirement_osstatus": 0,
+      "broker_decision": "ISSUED",
+      "local_xpc_roundtrip_ms": 0.453,
+      "identity_check_ms": 0.297,
+      "client_marker_sha256": "5bb96995288243af2b24952beab52c9b731153a5b49e818cece4340e58648aed",
+      "broker_marker_sha256": "5bb96995288243af2b24952beab52c9b731153a5b49e818cece4340e58648aed",
+      "case_evidence": "PASS"
+    }
+  ],
+  "cleanup": {
+    "open_control_job_reported_removed": true,
+    "pinned_job_reported_removed": true
+  },
+  "reported_final_status": {
+    "local_xpc_recipient_identity": "OBSERVED_FOR_TESTED_CASES",
+    "remote_issuer_attestation": "NOT_IMPLEMENTED",
+    "gpu_capture_prevention": "NOT_TESTED",
+    "gpu_memory_confidentiality": "UNVERIFIED",
+    "session_key_binding": "NOT_TESTED",
+    "production_key_release": "DENIED"
+  },
+  "interpretation_limits": [
+    "Five single-request local cases on one reported machine; not a statistical latency or inference benchmark.",
+    "The broker, research launcher, and supplied approved-code policy are trusted within this experiment.",
+    "This code uses one role-switching executable and a command-line policy; its hash alone is not a statement of an immutable worker role or authorization policy.",
+    "The log is user-reported research evidence, not an independently verified remote attestation.",
+    "No model, GPU computation, encrypted model delivery, recipient key ownership, replay protocol, or GPU capture prevention was tested here.",
+    "Host names, account names, temporary job IDs, and absolute local paths are omitted from this public record."
+  ]
+}
