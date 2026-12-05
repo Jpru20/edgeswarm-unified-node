@@ -1,0 +1,14 @@
+{
+  "date": "2026-12-05",
+  "unit_tests": 46,
+  "unit_result": "PASS",
+  "python39_syntax": "PASS",
+  "copied_v6_core_files_identical": true,
+  "public_circuit_test": "PASS",
+  "public_circuit_row_outputs": 512,
+  "actual_request_transport_bytes": 98606208,
+  "actual_response_transport_bytes": 28056,
+  "cryptography_in_runner_tests": "MOCKED",
+  "opencl_executed": false,
+  "cross_host_fhe_interoperability_tested": false
+}

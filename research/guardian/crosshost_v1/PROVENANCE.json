@@ -1,0 +1,21 @@
+{
+  "core_files": {
+    "guardian_nufhe_backend.py": {
+      "sha256": "f8c7d2010b54db0a10beaace7680bc3bf72d421c0728297d823d96d147fe52ce",
+      "bytes": 29935,
+      "source": "UNCHANGED_WINDOWS_V6_KIT"
+    },
+    "guardian_fhe_circuit.py": {
+      "sha256": "10a00c9c32a2d3a9b09339b09933d33ecf0826381593fc6b2da3a9d542a79f5e",
+      "bytes": 17128,
+      "source": "UNCHANGED_WINDOWS_V6_KIT"
+    },
+    "guardian_opencl_codegen.py": {
+      "sha256": "a85b43822b10d3168d8330eaf42bcce703ca3240eaad59489f26a7145deecf16",
+      "bytes": 13359,
+      "source": "UNCHANGED_WINDOWS_V6_KIT"
+    }
+  },
+  "crypto_source": "nucypher/nufhe@638e12e931fe39c0a5cd5ee5d271d40084e29b31 + Swarm1 phase_to_t32 patch",
+  "source_checks": "44 NuFHE and 52 Reikna known source files; not runtime attestation"
+}

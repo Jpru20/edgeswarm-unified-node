@@ -1,0 +1,21 @@
+{
+  "evidence_origin": "USER_PASTED_RUN_OUTPUT_NOT_REMOTE_ATTESTATION",
+  "record_date": "2026-12-05",
+  "source_commit": "4c589b67324277fa44b46626a2f84ba174af2ab5",
+  "source_script_sha256": "f165ed17160fbca431fa8857a56c1b6579b02c3692df8792a84b8c075d11278e",
+  "device": "Apple M4",
+  "fp64_advertised": false,
+  "result": "PASS_MAC_OWNER_LOCAL_ROUNDTRIP",
+  "exit_code": 0,
+  "compared_bits": 16,
+  "mismatch_count": 0,
+  "key_generation_seconds": 1.2377054159999998,
+  "encryption_seconds": 0.05861479100000011,
+  "decryption_seconds": 0.031577833000000055,
+  "evaluation_key_bytes": 98574144,
+  "secret_key_exported": false,
+  "worker_evaluation_tested": false,
+  "host_separation_tested": false,
+  "physical_zeroization_verified": false,
+  "production_key_release": "DENIED"
+}
