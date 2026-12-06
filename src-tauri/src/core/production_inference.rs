@@ -250,6 +250,31 @@ fn select_generation_policy_v176(
     }
 }
 
+// Conservative expansion of the existing opt-in adaptive policy.
+// Inspect the original customer instruction, not retrieved evidence.
+// JSON formatting by itself is never permission to suppress reasoning.
+fn routine_generation_instruction_v1(request: &str) -> bool {
+    let request = request.trim_start();
+    let request = request.strip_prefix("user:").unwrap_or(request).trim_start();
+    let starts_routine = |s: &str| [
+        "recommend ", "suggest ", "list ", "draft ",
+        "rewrite ", "rephrase ", "proofread ", "summarize ", "summarise ",
+        "write a short ", "write a brief ", "generate a short ", "create a short ",
+        "extract ", "format ", "convert ", "reformat ", "translate "
+    ].iter().any(|verb| s.trim_start().starts_with(verb));
+
+    if starts_routine(request) {
+        return true;
+    }
+
+    // Allow a short contextual preface followed by an explicit "based on ..."
+    // instruction. Do not select direct mode from arbitrary quoted/evidence text.
+    request.lines().take(8).map(str::trim).any(|line| {
+        line.starts_with("based on ") &&
+            line.split(',').skip(1).any(starts_routine)
+    })
+}
+
 fn direct_reasoning_eligible_v180(
     request: &str,
     grounded: bool,
@@ -263,7 +288,13 @@ fn direct_reasoning_eligible_v180(
         "analyze", "analyse", "compare", "trade-offs",
         "diagnose", "step by step", "think carefully",
         "reasoning", "think deeply", "complex",
-        "medical", "legal", "financial"
+        "medical", "legal", "financial",
+        "calculate", "calculation", "solve", "derive", "evaluate",
+        "optimize", "optimise", "prove", "tradeoff", "trade off",
+        "step-by-step", "think hard", "think through", "reason through",
+        "analysis", "in-depth", "in depth", "justify", "assess",
+        "verify", "audit", "constraints", "medication", "treatment",
+        "investment", "security", "architecture"
     ].iter().any(|term| p.contains(term)) {
         return false;
     }
@@ -276,10 +307,27 @@ fn direct_reasoning_eligible_v180(
         return true;
     }
 
-    [
-        "extract ", "format ", "convert ",
-        "reformat ", "translate "
-    ].iter().any(|term| p.trim_start().starts_with(term))
+    routine_generation_instruction_v1(&p)
+}
+
+// A reasoning-only length stop is classified only with positive runtime
+// evidence: observed reasoning, no answer, length finish, and a measured
+// completion count reaching the explicit authorized budget.
+fn empty_output_failure_v1(
+    reasoning_observed: bool,
+    finish_reason: Option<&str>,
+    requested_tokens: i64,
+    completion_tokens: Option<u64>,
+) -> &'static str {
+    if reasoning_observed &&
+        finish_reason == Some("length") &&
+        requested_tokens > 0 &&
+        completion_tokens == Some(requested_tokens as u64)
+    {
+        "production_reasoning_budget_exhausted"
+    } else {
+        "production_llama_empty_output"
+    }
 }
 
 fn apply_direct_reasoning_v180(body: &mut Value) {
@@ -579,6 +627,8 @@ impl ProductionLlamaClient {
         let mut generation_ms = None::<u64>;
         let mut finish_reason = None::<String>;
         let mut runtime_token_count_reported = false;
+        let mut reasoning_observed_v1 = false;
+        let mut completion_tokens_v1 = None::<u64>;
 
         let mut stream_done_v176 = false;
         for line_result in reader.lines() {
@@ -606,8 +656,18 @@ impl ProductionLlamaClient {
             let parsed: Value = serde_json::from_str(data)
                 .map_err(|_| "production_llama_stream_json_failed".to_string())?;
 
-            if funding_v176.is_some() && parsed.get("error").is_some() {
-                return Err("funding_runtime_stream_error".into());
+            if parsed.get("error").is_some() {
+                return Err(if funding_v176.is_some() {
+                    "funding_runtime_stream_error".into()
+                } else {
+                    "production_llama_stream_error".into()
+                });
+            }
+            // Retain presence and counts only; never log or forward reasoning text.
+            reasoning_observed_v1 |= parsed.pointer("/choices/0/delta/reasoning_content")
+                .and_then(Value::as_str).map_or(false, |s| !s.is_empty());
+            if let Some(n) = parsed.pointer("/usage/completion_tokens").and_then(Value::as_u64) {
+                completion_tokens_v1 = Some(n);
             }
             telemetry.observe(&parsed);
             if let Some(reason) = completion_finish_reason_v1(&parsed) {
@@ -677,7 +737,10 @@ impl ProductionLlamaClient {
         let output = output.trim();
 
         if output.is_empty() {
-            return Err("production_llama_empty_output".into());
+            return Err(empty_output_failure_v1(
+                reasoning_observed_v1, finish_reason.as_deref(),
+                request_max_tokens, completion_tokens_v1,
+            ).into());
         }
 
         let ai_output = if output.starts_with('{') {
@@ -1026,7 +1089,15 @@ impl ProductionLlamaClient {
             .trim();
 
         if output.is_empty() {
-            return Err("production_llama_empty_output".into());
+            let reasoning_observed = parsed.pointer("/choices/0/message/reasoning_content")
+                .and_then(Value::as_str).map_or(false, |s| !s.is_empty());
+            let finish_reason = completion_finish_reason_v1(&parsed);
+            let completion_tokens = parsed.pointer("/usage/completion_tokens")
+                .and_then(Value::as_u64);
+            return Err(empty_output_failure_v1(
+                reasoning_observed, finish_reason.as_deref(),
+                request_max_tokens, completion_tokens,
+            ).into());
         }
 
         let ai_output = if generation.mode == "json" {
@@ -1365,6 +1436,15 @@ pub(crate) fn inference_failure_details_v176(error: &str) -> Value {
         "production_llama_stream_timeout" => "runtime_timeout",
         "production_llama_request_failed" |
         "production_llama_stream_request_failed" => "runtime_request_failed",
+        "production_reasoning_budget_exhausted" => "reasoning_budget_exhausted",
+        "production_llama_empty_output" => "runtime_empty_output",
+        "production_json_output_invalid" |
+        "production_json_output_not_object" => "runtime_invalid_json",
+        "production_llama_response_read_failed" => "runtime_response_read_failed",
+        "production_llama_response_invalid" => "runtime_response_invalid",
+        "production_llama_stream_read_failed" => "runtime_stream_read_failed",
+        "production_llama_stream_json_failed" => "runtime_stream_json_failed",
+        "production_llama_stream_error" => "runtime_stream_error",
         _ => "runtime_inference_failed"
     };
 
@@ -1519,4 +1599,75 @@ fn adaptive_reasoning_code_replay_v180() {
     println!("FINISH_REASON={:?}",r.finish_reason);
     println!("ANSWER={}",r.ai_output);
     assert_eq!(r.finish_reason.as_deref(),Some("stop"));
+}
+
+
+#[cfg(test)]
+mod adaptive_reasoning_budget_v1_tests {
+    use super::*;
+
+    #[test]
+    fn routine_generation_with_context_is_eligible() {
+        for request in [
+            "Recommend exactly five books. Return only valid JSON.",
+            "USER:\nA reader has a book in their library.\n\nBased on its themes, subjects, and authors, recommend five books.\nReturn ONLY valid JSON, no markdown.",
+            "Suggest five short captions.",
+            "Rewrite this email in a friendly tone.",
+            "Draft a brief welcome note.",
+            "Summarize this paragraph."
+        ] {
+            assert!(direct_reasoning_eligible_v180(request, false), "{request}");
+        }
+    }
+
+    #[test]
+    fn complex_and_ambiguous_requests_keep_model_reasoning() {
+        for request in [
+            "Return ONLY valid JSON. Solve a mathematical problem.",
+            "Recommend a financial investment.",
+            "Recommend an optimal solution and justify the trade-offs.",
+            "Write code for a distributed scheduler.",
+            "Think carefully and recommend five actions.",
+            "Return only valid JSON.",
+            "Explain the cause of the event."
+        ] {
+            assert!(!direct_reasoning_eligible_v180(request, false), "{request}");
+        }
+    }
+
+    #[test]
+    fn exhaustion_requires_measured_evidence() {
+        assert_eq!(empty_output_failure_v1(true, Some("length"), 1024, Some(1024)),
+            "production_reasoning_budget_exhausted");
+        for (observed, reason, budget, used) in [
+            (false, Some("length"), 1024, Some(1024)),
+            (true, Some("stop"), 1024, Some(1024)),
+            (true, Some("length"), 1024, None),
+            (true, Some("length"), 1024, Some(512)),
+            (true, Some("length"), -1, Some(1024)),
+        ] {
+            assert_eq!(empty_output_failure_v1(observed, reason, budget, used),
+                "production_llama_empty_output");
+        }
+    }
+
+    #[test]
+    fn diagnostic_codes_are_distinct_and_redacted() {
+        for (internal, expected) in [
+            ("production_reasoning_budget_exhausted", "reasoning_budget_exhausted"),
+            ("production_llama_empty_output", "runtime_empty_output"),
+            ("production_json_output_invalid", "runtime_invalid_json"),
+            ("production_json_output_not_object", "runtime_invalid_json"),
+            ("production_llama_response_read_failed", "runtime_response_read_failed"),
+            ("production_llama_response_invalid", "runtime_response_invalid"),
+            ("production_llama_stream_read_failed", "runtime_stream_read_failed"),
+            ("production_llama_stream_json_failed", "runtime_stream_json_failed"),
+            ("production_llama_stream_error", "runtime_stream_error"),
+            ("unknown private diagnostic", "runtime_inference_failed"),
+        ] {
+            let value = inference_failure_details_v176(internal);
+            assert_eq!(value["code"], expected);
+            assert!(!value.to_string().contains("unknown private diagnostic"));
+        }
+    }
 }

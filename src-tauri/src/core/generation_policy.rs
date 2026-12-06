@@ -46,6 +46,12 @@ fn is_json_response_prompt_v2(prompt: &str) -> bool {
     [
         "return valid json only",
         "return json only",
+        "return only valid json",
+        "return only json",
+        "output valid json only",
+        "output json only",
+        "output only valid json",
+        "output only json",
         "use keys:",
         "\"summary\"",
         "\"risks\"",
@@ -268,5 +274,30 @@ mod tests {
         assert_eq!(settings.max_tokens, workload.max_output_tokens);
         assert!((settings.temperature - 0.05).abs() < 0.0001);
         assert!((settings.top_p - 0.75).abs() < 0.0001);
+    }
+}
+
+
+#[cfg(test)]
+mod explicit_json_order_budget_v1_tests {
+    use super::*;
+
+    #[test]
+    fn equivalent_json_instructions_preserve_budget() {
+        for prompt in [
+            "Return valid JSON only, no markdown.",
+            "Return ONLY valid JSON, no markdown.",
+            "Return only JSON.",
+            "Output only valid JSON."
+        ] {
+            for policy in [production_generation_settings_v1, production_generation_settings_adaptive_v1] {
+                let settings = policy(prompt, None, Some(1024));
+                assert_eq!(settings.mode, "json");
+                assert_eq!(settings.max_tokens, 1024);
+            }
+        }
+        let general = production_generation_settings_adaptive_v1(
+            "Explain how a JSON document is stored.", None, Some(1024));
+        assert_eq!(general.mode, "general");
     }
 }
