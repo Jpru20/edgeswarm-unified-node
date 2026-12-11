@@ -13,6 +13,8 @@ use reqwest::{blocking::Client,redirect::Policy,Url};
 use std::{io::Read,time::Duration};
 
 const MAX_PAYLOAD:usize=16*1024;
+// Transport bounds for the development result route, not a token budget.
+const MAX_RESULT_PAYLOAD:usize=16*1024*1024;
 const MAX_RESPONSE:usize=64*1024;
 const MAX_SAFE_INT:u64=9_007_199_254_740_991;
 
@@ -58,11 +60,66 @@ impl BoundAssignment{
         }
         let (event,payload)=kind.parts(sequence)?;
         let bytes=serde_json::to_vec(&payload).map_err(|_|"controlled_event_encode")?;
-        if bytes.len()>MAX_PAYLOAD{return Err("controlled_event_payload_too_large".into());}
+        self.prepare_exact_bytes(execution_id,sequence,event,&bytes,MAX_PAYLOAD,key)
+    }
+
+    // Preserve the complete existing result envelope, including its legacy
+    // output signature and supplementary runtime/token telemetry. No result
+    // is reconstructed from a newer assignment. The new outer signature
+    // covers the exact original bytes.
+    pub fn prepare_result(&self,execution_id:&str,sequence:u64,original:&[u8],key:&str)
+        ->Result<PreparedEvent,String>{
+        if sequence==0||sequence>10_000_000||original.len()>MAX_RESULT_PAYLOAD{
+            return Err("controlled_result_transport_invalid".into());
+        }
+        let v:Value=serde_json::from_slice(original).map_err(|_|"controlled_result_json_invalid")?;
+        let root=v.as_object().ok_or("controlled_result_envelope_invalid")?;
+        if root.len()!=2||!root.contains_key("fileHash")||!root.contains_key("payload"){
+            return Err("controlled_result_envelope_invalid".into());
+        }
+        let p=&v["payload"];
+        let task_id=match &p["taskId"]{
+            Value::String(s)=>s.clone(),
+            Value::Number(n)=>n.as_u64().filter(|x|*x>0&&*x<=MAX_SAFE_INT)
+                .map(|x|x.to_string()).ok_or("controlled_task_id_precision")?,
+            _=>return Err("controlled_result_task_id_invalid".into()),
+        };
+        let model=p["modelIdUsed"].as_str().ok_or("controlled_result_model_missing")?;
+        let hardware=p["hardwareId"].as_str().ok_or("controlled_result_hardware_missing")?;
+        self.binding.for_task(&task_id,hardware,model)?;
+        let output=p["aiOutput"].as_str().filter(|x|!x.trim().is_empty())
+            .ok_or("controlled_result_output_invalid")?;
+        if p["status"].as_str()!=Some("success")||!p["attemptId"].is_null()||
+            p["requiredModel"].as_str()!=self.task.required_model.as_deref()||
+            v["fileHash"].as_str()!=Some(digest(output.as_bytes()).as_str()){
+            return Err("controlled_result_identity_invalid".into());
+        }
+        // Verify the existing wallet signature before signing the whole
+        // envelope. Server still checks authenticated ownership and lease.
+        let score=p["score"].as_u64().filter(|x|*x<=100).ok_or("controlled_result_score_invalid")?;
+        let signature=p["signature"].as_str().ok_or("controlled_result_signature_missing")?;
+        let worker=p["worker"].as_str().ok_or("controlled_result_wallet_missing")?;
+        if signature.len()!=132||!signature.starts_with("0x")||
+            !signature[2..].bytes().all(|b|b.is_ascii_hexdigit()) {
+            return Err("controlled_result_signature_invalid".into());
+        }
+        let message=super::result_signing::result_message(&task_id,score as u16,
+            v["fileHash"].as_str().unwrap(),hardware);
+        if !super::result_signing::recover_eip191_signer_v1(&message,signature)?.eq_ignore_ascii_case(worker){
+            return Err("controlled_result_wallet_mismatch".into());
+        }
+        self.prepare_exact_bytes(execution_id,sequence,"result.submit",original,MAX_RESULT_PAYLOAD,key)
+    }
+
+    fn prepare_exact_bytes(&self,execution_id:&str,sequence:u64,event:&str,bytes:&[u8],max:usize,key:&str)
+        ->Result<PreparedEvent,String>{
+        if bytes.len()>max||sequence==0||sequence>10_000_000{
+            return Err("controlled_event_payload_too_large_or_sequence_invalid".into());
+        }
         let signed=AttemptEvent{binding:self.binding.clone(),event:event.into(),execution_id:execution_id.into(),
-            sequence,payload_sha256:digest(&bytes)};
-        let signature=signed.sign(&bytes,key)?;
-        let wire=SignedEvent{event:signed.clone(),signature,payload_base64:STANDARD.encode(&bytes)};
+            sequence,payload_sha256:digest(bytes)};
+        let signature=signed.sign(bytes,key)?;
+        let wire=SignedEvent{event:signed.clone(),signature,payload_base64:STANDARD.encode(bytes)};
         let body=serde_json::to_vec(&wire).map_err(|_|"controlled_event_encode")?;
         Ok(PreparedEvent{body,event:signed})
     }
@@ -73,6 +130,7 @@ pub enum EventPayload{
     FundedProgress{output_chars:u64,output_billing_chars:u64,elapsed_ms:u64},
     SearchClaim{query_sha256:String},
     CancelAck{stopped:bool},
+    StreamFrame{event:String,payload:Value},
 }
 impl EventPayload{
     fn parts(self,seq:u64)->Result<(&'static str,Value),String>{
@@ -91,6 +149,10 @@ impl EventPayload{
                 query_sha256.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))=>
                 Ok(("search.claim",json!({"querySha256":query_sha256}))),
             Self::CancelAck{stopped}=>Ok(("cancel.ack",json!({"outcome":if stopped{"stopped"}else{"unsupported"}}))),
+            Self::StreamFrame{event,payload} if payload.is_object()&&
+                matches!(event.as_str(),"generation.started"|"chunk"|"generation.completed"|"generation.error")&&
+                ((seq==1)==(event=="generation.started"))=>
+                Ok(("stream.frame",json!({"event":event,"payload":payload}))),
             _=>Err("controlled_event_payload_invalid".into())
         }
     }
@@ -105,6 +167,38 @@ struct SignedEvent{
 pub struct PreparedEvent{body:Vec<u8>,event:AttemptEvent}
 impl PreparedEvent{
     pub fn exact_body(&self)->&[u8]{&self.body}
+
+    fn exact_output_ack(&self,reply:&EventReply)->Result<(),String>{
+        let v=&reply.body;
+        let binding:AttemptBinding=serde_json::from_value(v["nodeControlV1"].clone())
+            .map_err(|_|"controlled_output_ack_binding_missing")?;
+        if reply.status!=200||v["ok"].as_bool()!=Some(true)||binding!=self.event.binding||
+            v["requestPayloadSha256"].as_str()!=Some(self.event.payload_sha256.as_str())||
+            v["event"].as_str()!=Some(self.event.event.as_str())||
+            v["executionId"].as_str()!=Some(self.event.execution_id.as_str())||
+            v["sequence"].as_u64()!=Some(self.event.sequence){
+            return Err("controlled_output_ack_identity_mismatch".into());
+        }
+        Ok(())
+    }
+
+    // Admission does not mean verification, delivery, or payment.
+    pub fn received_for_verification(&self,reply:&EventReply)->Result<(),String>{
+        self.exact_output_ack(reply)?;
+        if self.event.event!="result.submit"||reply.body["status"].as_str()!=Some("received_for_verification")||
+            reply.body["answerReady"].as_bool()!=Some(false){
+            return Err("controlled_result_receipt_invalid".into());
+        }
+        Ok(())
+    }
+    pub fn admitted_stream_review(&self,reply:&EventReply)->Result<(),String>{
+        self.exact_output_ack(reply)?;
+        if self.event.event!="stream.frame"||reply.body["status"].as_str()!=Some("frame_admitted_for_review")||
+            reply.body["published"].as_bool()!=Some(false){
+            return Err("controlled_stream_review_receipt_invalid".into());
+        }
+        Ok(())
+    }
 
     // Match the exact signed request, not just the task or current execution.
     // The existing controller consumes its own legacy receipt shape only
@@ -158,7 +252,13 @@ impl AttemptTransport{
     // retry, fallback to legacy submission, or mark cancellation complete.
     pub fn send(&self,event:&PreparedEvent,bearer:&str)->Result<EventReply,String>{
         if bearer.is_empty(){return Err("controlled_event_auth_missing".into());}
-        let r=self.http.post(self.url.clone()).bearer_auth(bearer)
+        let mut url=self.url.clone();
+        match event.event.event.as_str(){
+            "result.submit"=>url.set_path("/v1/node/control/result"),
+            "stream.frame"=>url.set_path("/v1/node/control/stream-frame"),
+            _=>{}
+        }
+        let r=self.http.post(url).bearer_auth(bearer)
             .header(reqwest::header::CONTENT_TYPE,"application/json").body(event.body.clone())
             .send().map_err(|_|"controlled_event_transport_outcome_unknown")?;
         let status=r.status().as_u16();
@@ -249,6 +349,43 @@ mod tests{
         let mut wrong=body.clone();wrong["funding"]["status"]=json!("funding_unconfirmed");
         assert!(p.existing_funding_ack(&EventReply{status:200,body:wrong}).is_err());
         assert!(p.existing_funding_ack(&EventReply{status:409,body}).is_err());
+    }
+
+    #[test]fn result_transport_preserves_existing_signature_and_exact_envelope(){
+        let mut v=task();v["requiredModel"]=json!("Neural-Inference-3B");
+        let a=BoundAssignment::from_task_value(v,&"a".repeat(64)).unwrap();
+        let original=super::super::task_client::build_submit_result(a.task(),"51","fixture@example.invalid",WALLET,
+            &"a".repeat(64),KEY,12,"fixture-model","llama.cpp","cpu").unwrap();
+        let mut value=serde_json::to_value(original).unwrap();
+        value["payload"]["output_tokens"]=json!(2);
+        // Keep whitespace in the original result, rather than normalizing it.
+        let raw=serde_json::to_vec_pretty(&value).unwrap();
+        let prepared=a.prepare_result("exec",1,&raw,KEY).unwrap();
+        let envelope:Value=serde_json::from_slice(prepared.exact_body()).unwrap();
+        let bytes=STANDARD.decode(envelope["payloadBase64"].as_str().unwrap()).unwrap();
+        assert_eq!(bytes,raw);
+        let event:AttemptEvent=serde_json::from_value(envelope["event"].clone()).unwrap();
+        assert_eq!(event.event,"result.submit");
+        assert!(event.verify(&raw,envelope["signature"].as_str().unwrap(),WALLET).is_ok());
+        let reply=json!({"ok":true,"nodeControlV1":a.binding(),"requestPayloadSha256":event.payload_sha256,
+            "event":"result.submit","executionId":"exec","sequence":1,"status":"received_for_verification","answerReady":false});
+        assert!(prepared.received_for_verification(&EventReply{status:200,body:reply.clone()}).is_ok());
+        let mut wrong=reply.clone();wrong["answerReady"]=json!(true);
+        assert!(prepared.received_for_verification(&EventReply{status:200,body:wrong}).is_err());
+        let mut wrong=reply.clone();wrong["nodeControlV1"]["attemptVersion"]=json!(3);
+        assert!(prepared.received_for_verification(&EventReply{status:200,body:wrong}).is_err());
+        value["payload"]["aiOutput"]=json!("52");
+        assert!(a.prepare_result("exec",1,&serde_json::to_vec(&value).unwrap(),KEY).is_err());
+    }
+    #[test]fn stream_review_ack_is_never_customer_delivery(){
+        let a=BoundAssignment::from_task_value(task(),&"a".repeat(64)).unwrap();
+        let p=a.prepare("exec",2,EventPayload::StreamFrame{event:"chunk".into(),payload:json!({"text":"51"})},KEY).unwrap();
+        let mut v=json!({"ok":true,"nodeControlV1":a.binding(),"requestPayloadSha256":p.event.payload_sha256,
+            "event":"stream.frame","executionId":"exec","sequence":2,"status":"frame_admitted_for_review","published":false});
+        assert!(p.admitted_stream_review(&EventReply{status:200,body:v.clone()}).is_ok());
+        v["published"]=json!(true);
+        assert!(p.admitted_stream_review(&EventReply{status:200,body:v}).is_err());
+        assert!(a.prepare("exec",2,EventPayload::StreamFrame{event:"ready".into(),payload:json!({})},KEY).is_err());
     }
 
 }
