@@ -204,3 +204,7 @@ pub mod power_guard;
 pub mod node_evidence_decision_v1;
 pub mod node_evidence_inventory_v1;
 pub mod node_local_collection_v1;
+
+// Isolated node-control policy; no live control transport or worker integration.
+#[cfg(test)]
+mod node_control_v1;

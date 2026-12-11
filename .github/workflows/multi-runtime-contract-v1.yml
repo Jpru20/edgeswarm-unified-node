@@ -5,6 +5,7 @@ on:
       - feature/multi-runtime-v1-20261211
     paths:
       - 'src-tauri/src/runtime/multi_runtime_v1.rs'
+      - 'src-tauri/src/core/node_control_v1.rs'
       - '.github/workflows/multi-runtime-contract-v1.yml'
 
 permissions:
@@ -29,3 +30,6 @@ jobs:
           rustc --version
           rustc --edition=2021 --test src-tauri/src/runtime/multi_runtime_v1.rs -o multi-runtime-test.exe
           ./multi-runtime-test.exe --nocapture
+
+          rustc --edition=2021 --test src-tauri/src/core/node_control_v1.rs -o node-control-test.exe
+          ./node-control-test.exe --nocapture
