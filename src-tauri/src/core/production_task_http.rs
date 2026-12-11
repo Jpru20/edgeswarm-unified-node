@@ -271,8 +271,24 @@ fn decode_task_poll_body_v170(
         return Err("task_poll_media_type_invalid".into());
     };
 
-    serde_json::from_slice(&raw)
-        .map_err(|_| "task_poll_response_invalid".into())
+    decode_legacy_assignment_body_v1(&raw)
+}
+
+// CONTROLLED_ASSIGNMENT_DOWNGRADE_FENCE_V1
+// The existing worker cannot execute a controlled assignment until every
+// signed transport/settlement path is connected. Do not silently drop the
+// server-issued lease identity from a JSON or compact task envelope.
+fn decode_legacy_assignment_body_v1(raw: &[u8]) -> Result<GetJobsResponse, String> {
+    let v: Value = serde_json::from_slice(raw)
+        .map_err(|_| "task_poll_response_invalid".to_string())?;
+    let controlled = |task: &Value| task.as_object()
+        .is_some_and(|o| o.contains_key("nodeControlV1") || o.contains_key("node_control_v1"));
+    if v.get("task").is_some_and(controlled)
+        || v.get("tasks").and_then(Value::as_array).is_some_and(|a| a.iter().any(controlled))
+    {
+        return Err("controlled_assignment_requires_bound_transport".into());
+    }
+    serde_json::from_value(v).map_err(|_| "task_poll_response_invalid".into())
 }
 
 pub fn poll_once_with_limit(
@@ -357,9 +373,16 @@ pub fn poll_once_with_limit(
             return Ok(decoded_v170);
         }
 
-        return response
-            .json::<GetJobsResponse>()
-            .map_err(|_| "task_poll_response_invalid".to_string());
+        // The uncompressed compatibility path must enforce the same fence.
+        const MAX_BODY: usize = (2 << 20) + (64 << 10) + 48;
+        let mut reader = response.take((MAX_BODY + 1) as u64);
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)
+            .map_err(|_| "task_poll_body_read_failed".to_string())?;
+        if bytes.len() > MAX_BODY {
+            return Err("task_poll_body_too_large".into());
+        }
+        return decode_legacy_assignment_body_v1(&bytes);
     }
 
     Err("task_poll_auth_failed_after_refresh".into())
@@ -1229,5 +1252,25 @@ mod swct_actual_http_v170 {
 
         println!("ACTUAL_COMPACT_RESULT_SUBMISSION=PASS");
         println!("SIGNED_ENVELOPE_BYTES_PRESERVED=PASS");
+    }
+}
+
+#[cfg(test)]
+mod controlled_assignment_downgrade_tests {
+    use super::*;
+    #[test]
+    fn legacy_decoder_refuses_controlled_single_and_batch_tasks() {
+        for v in [
+            serde_json::json!({"task":{"taskId":1,"nodeControlV1":null}}),
+            serde_json::json!({"tasks":[{"taskId":1},{"taskId":2,"nodeControlV1":{}}]}),
+            serde_json::json!({"task":{"taskId":1,"node_control_v1":{}}}),
+        ] {
+            let raw=serde_json::to_vec(&v).unwrap();
+            assert_eq!(decode_legacy_assignment_body_v1(&raw).unwrap_err(),"controlled_assignment_requires_bound_transport");
+            assert_eq!(decode_task_poll_body_v170("application/json",&raw).unwrap_err(),"controlled_assignment_requires_bound_transport");
+            let packed=crate::core::swarm_compact_transport_v1::encode(crate::core::swarm_compact_transport_v1::Kind::Task,&raw).unwrap();
+            assert_eq!(decode_task_poll_body_v170("application/vnd.swarm.swct.v1",&packed).unwrap_err(),"controlled_assignment_requires_bound_transport");
+        }
+        assert!(decode_legacy_assignment_body_v1(br#"{"tasks":[{"taskId":1,"prompt":"ordinary"}]}"#).is_ok());
     }
 }

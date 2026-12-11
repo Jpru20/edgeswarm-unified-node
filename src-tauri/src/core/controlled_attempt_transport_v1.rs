@@ -1,0 +1,193 @@
+//! Development-only bound task envelope and signed event HTTP path.
+//! Does not dispatch customer tasks, acknowledge a completed result, extend
+//! dynamic funding or bypass any existing production transport.
+#![allow(dead_code)]
+use super::{
+    node_control_wire_v1::{AttemptBinding,AttemptEvent,digest},
+    task_client::TaskEnvelope,
+};
+use base64::{Engine as _,engine::general_purpose::STANDARD};
+use serde::Serialize;
+use serde_json::{json,Value};
+use reqwest::{blocking::Client,redirect::Policy,Url};
+use std::{io::Read,time::Duration};
+
+const MAX_PAYLOAD:usize=16*1024;
+const MAX_RESPONSE:usize=64*1024;
+const MAX_SAFE_INT:u64=9_007_199_254_740_991;
+
+pub struct BoundAssignment{
+    task:TaskEnvelope,
+    binding:AttemptBinding,
+}
+
+impl BoundAssignment{
+    pub fn from_task_value(mut value:Value,hardware:&str)->Result<Self,String>{
+        let obj=value.as_object_mut().ok_or("controlled_task_not_object")?;
+        if obj.contains_key("node_control_v1"){return Err("controlled_task_noncanonical_binding".into());}
+        let raw=obj.remove("nodeControlV1").ok_or("controlled_task_binding_missing")?;
+        let binding:AttemptBinding=serde_json::from_value(raw).map_err(|_|"controlled_task_binding_invalid")?;
+        let task:TaskEnvelope=serde_json::from_value(value).map_err(|_|"controlled_task_envelope_invalid")?;
+        let id=match &task.task_id{
+            Value::String(s)=>s.clone(),
+            Value::Number(n)=>n.as_u64().filter(|x|*x>0&&*x<=MAX_SAFE_INT)
+                .map(|x|x.to_string()).ok_or("controlled_task_id_precision")?,
+            _=>return Err("controlled_task_id_invalid".into()),
+        };
+        let model=task.selected_model.as_deref().ok_or("controlled_task_model_missing")?;
+        binding.for_task(&id,hardware,model)?;
+        if let Some(version)=task.tool_contract.as_ref().and_then(|t|t.node_owned_retrieval_v1.as_ref()).and_then(|r|r.attempt_version){
+            if version!=binding.attempt_version{return Err("controlled_task_retrieval_attempt_mismatch".into());}
+        }
+        Ok(Self{task,binding})
+    }
+    pub fn task(&self)->&TaskEnvelope{&self.task}
+    pub fn binding(&self)->&AttemptBinding{&self.binding}
+
+    // Preparation is deterministic for the original lease/event/sequence/payload.
+    // Retry callers reuse the exact PreparedEvent, never reconstruct against a new lease.
+    pub fn prepare(&self,execution_id:&str,sequence:u64,kind:EventPayload,key:&str)
+        ->Result<PreparedEvent,String>{
+        let (event,payload)=kind.parts(sequence)?;
+        let bytes=serde_json::to_vec(&payload).map_err(|_|"controlled_event_encode")?;
+        if bytes.len()>MAX_PAYLOAD{return Err("controlled_event_payload_too_large".into());}
+        let signed=AttemptEvent{binding:self.binding.clone(),event:event.into(),execution_id:execution_id.into(),
+            sequence,payload_sha256:digest(&bytes)};
+        let signature=signed.sign(&bytes,key)?;
+        let wire=SignedEvent{event:signed,signature,payload_base64:STANDARD.encode(&bytes)};
+        let body=serde_json::to_vec(&wire).map_err(|_|"controlled_event_encode")?;
+        Ok(PreparedEvent{body})
+    }
+}
+pub enum EventPayload{
+    Started{elapsed_ms:u64},
+    Progress{output_chars:u64,elapsed_ms:u64},
+    SearchClaim{query_sha256:String},
+    CancelAck{stopped:bool},
+}
+impl EventPayload{
+    fn parts(self,seq:u64)->Result<(&'static str,Value),String>{
+        if seq==0||seq>10_000_000{return Err("controlled_event_sequence_invalid".into());}
+        match self{
+            Self::Started{elapsed_ms} if seq==1&&elapsed_ms<=MAX_SAFE_INT=>
+                Ok(("generation.started",json!({"outputChars":0,"elapsedMs":elapsed_ms}))),
+            Self::Progress{output_chars,elapsed_ms} if seq>1&&output_chars<=10_000_000&&elapsed_ms<=MAX_SAFE_INT=>
+                Ok(("generation.progress",json!({"outputChars":output_chars,"elapsedMs":elapsed_ms}))),
+            Self::SearchClaim{query_sha256} if seq<=8&&query_sha256.len()==64&&
+                query_sha256.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))=>
+                Ok(("search.claim",json!({"querySha256":query_sha256}))),
+            Self::CancelAck{stopped}=>Ok(("cancel.ack",json!({"outcome":if stopped{"stopped"}else{"unsupported"}}))),
+            _=>Err("controlled_event_payload_invalid".into())
+        }
+    }
+}
+#[derive(Serialize)]
+#[serde(rename_all="camelCase")]
+struct SignedEvent{
+    event:AttemptEvent,
+    signature:String,
+    payload_base64:String,
+}
+pub struct PreparedEvent{body:Vec<u8>}
+impl PreparedEvent{
+    pub fn exact_body(&self)->&[u8]{&self.body}
+}
+#[derive(Debug)]
+pub struct EventReply{pub status:u16,pub body:Value}
+pub struct AttemptTransport{http:Client,url:Url}
+impl AttemptTransport{
+    fn new(url:Url)->Result<Self,String>{
+        let http=Client::builder().no_proxy().redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(15))
+            .build().map_err(|_|"controlled_event_client_failed")?;
+        Ok(Self{http,url})
+    }
+    pub fn approved_https(origin:&str,approved_host:&str)->Result<Self,String>{
+        let u=Url::parse(origin).map_err(|_|"controlled_event_origin_invalid")?;
+        if u.scheme()!="https"||u.host_str()!=Some(approved_host)||u.path()!="/"||
+            !u.username().is_empty()||u.password().is_some()||u.query().is_some()||u.fragment().is_some(){
+            return Err("controlled_event_origin_invalid".into());
+        }
+        Self::new(u.join("/v1/node/control/attempt-event").map_err(|_|"controlled_event_origin_invalid")?)
+    }
+    pub fn loopback_fixture(port:u16)->Result<Self,String>{
+        if port==0||port==18081{return Err("controlled_event_fixture_port_invalid".into());}
+        Self::new(Url::parse(&format!("http://127.0.0.1:{port}/v1/node/control/attempt-event")).map_err(|_|"controlled_event_origin_invalid")?)
+    }
+    // A transport failure may be an ambiguous commit. Do not automatically
+    // retry, fallback to legacy submission, or mark cancellation complete.
+    pub fn send(&self,event:&PreparedEvent,bearer:&str)->Result<EventReply,String>{
+        if bearer.is_empty(){return Err("controlled_event_auth_missing".into());}
+        let r=self.http.post(self.url.clone()).bearer_auth(bearer)
+            .header(reqwest::header::CONTENT_TYPE,"application/json").body(event.body.clone())
+            .send().map_err(|_|"controlled_event_transport_outcome_unknown")?;
+        let status=r.status().as_u16();
+        let mut bytes=Vec::new();
+        r.take((MAX_RESPONSE+1) as u64).read_to_end(&mut bytes)
+            .map_err(|_|"controlled_event_response_unknown")?;
+        if bytes.len()>MAX_RESPONSE{return Err("controlled_event_response_too_large".into());}
+        let body=serde_json::from_slice(&bytes).map_err(|_|"controlled_event_response_unknown")?;
+        Ok(EventReply{status,body})
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use std::{io::{BufRead,BufReader,Write},net::TcpListener,thread};
+    const KEY:&str="0000000000000000000000000000000000000000000000000000000000000001";
+    const WALLET:&str="0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
+    fn task()->Value{json!({"taskId":"9007199254740993","selectedModel":"fixture-model","prompt":"synthetic only",
+        "nodeControlV1":{"version":"node-control-attempt-v1","taskId":"9007199254740993","hardwareId":"a".repeat(64),
+        "modelId":"fixture-model","attemptVersion":2,"leaseEpoch":1,"leaseId":"01234567-89ab-4cde-8fab-0123456789ab"}})}
+    #[test]fn task_binding_cannot_be_dropped_or_reconstructed(){
+        let a=BoundAssignment::from_task_value(task(),&"a".repeat(64)).unwrap();
+        assert_eq!(a.binding().task_id,"9007199254740993");
+        let mut wrong=task();wrong["taskId"]=json!(9007199254740993u64);
+        assert!(BoundAssignment::from_task_value(wrong,&"a".repeat(64)).is_err());
+        let mut wrong=task();wrong["selectedModel"]=json!("other");
+        assert!(BoundAssignment::from_task_value(wrong,&"a".repeat(64)).is_err());
+        let mut wrong=task();wrong["nodeControlV1"]=Value::Null;
+        assert!(BoundAssignment::from_task_value(wrong,&"a".repeat(64)).is_err());
+        assert!(BoundAssignment::from_task_value(task(),&"b".repeat(64)).is_err());
+        assert!(a.prepare("exec",2,EventPayload::Started{elapsed_ms:1},KEY).is_err());
+    }
+    #[test]fn exact_signed_bytes_travel_over_http_without_legacy_fallback(){
+        let a=BoundAssignment::from_task_value(task(),&"a".repeat(64)).unwrap();
+        let prepared=a.prepare("fixture-exec",1,EventPayload::Started{elapsed_ms:10},KEY).unwrap();
+        let expected=prepared.exact_body().to_vec();
+        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let port=listener.local_addr().unwrap().port();
+        let server=thread::spawn(move||{
+            let(mut socket,_)=listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader=BufReader::new(&mut socket);
+            let mut line=String::new();reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /v1/node/control/attempt-event "));
+            let mut n=0usize;let mut authed=false;
+            loop{
+                line.clear();assert_ne!(reader.read_line(&mut line).unwrap(),0);
+                if line.trim().is_empty(){break;}
+                if let Some((k,v))=line.split_once(':'){
+                    if k.eq_ignore_ascii_case("content-length"){n=v.trim().parse().unwrap();}
+                    if k.eq_ignore_ascii_case("authorization"){authed=v.trim()=="Bearer fixture";}
+                }
+            }
+            assert!(authed&&n<MAX_RESPONSE);
+            let mut raw=vec![0;n];reader.read_exact(&mut raw).unwrap();drop(reader);
+            assert_eq!(raw,expected);
+            let v:Value=serde_json::from_slice(&raw).unwrap();
+            let event:AttemptEvent=serde_json::from_value(v["event"].clone()).unwrap();
+            let payload=STANDARD.decode(v["payloadBase64"].as_str().unwrap()).unwrap();
+            assert!(event.verify(&payload,v["signature"].as_str().unwrap(),WALLET).is_ok());
+            assert_eq!(serde_json::from_slice::<Value>(&payload).unwrap(),json!({"outputChars":0,"elapsedMs":10}));
+            let response=b"{\"ok\":false,\"reason\":\"node_control_attempt_fenced\"}";
+            write!(socket,"HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",response.len()).unwrap();
+            socket.write_all(response).unwrap();
+        });
+        let r=AttemptTransport::loopback_fixture(port).unwrap().send(&prepared,"fixture").unwrap();
+        assert_eq!(r.status,409);
+        assert_eq!(r.body["reason"],"node_control_attempt_fenced");
+        server.join().unwrap();
+    }
+}
