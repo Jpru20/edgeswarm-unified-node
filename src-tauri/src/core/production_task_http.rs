@@ -288,7 +288,9 @@ fn decode_legacy_assignment_body_v1(raw: &[u8]) -> Result<GetJobsResponse, Strin
     {
         return Err("controlled_assignment_requires_bound_transport".into());
     }
-    serde_json::from_value(v).map_err(|_| "task_poll_response_invalid".into())
+    // Decode the original bytes so duplicate known fields are still rejected
+    // by the original typed deserializer (Value would collapse duplicates).
+    serde_json::from_slice(raw).map_err(|_| "task_poll_response_invalid".into())
 }
 
 pub fn poll_once_with_limit(
@@ -1272,5 +1274,7 @@ mod controlled_assignment_downgrade_tests {
             assert_eq!(decode_task_poll_body_v170("application/vnd.swarm.swct.v1",&packed).unwrap_err(),"controlled_assignment_requires_bound_transport");
         }
         assert!(decode_legacy_assignment_body_v1(br#"{"tasks":[{"taskId":1,"prompt":"ordinary"}]}"#).is_ok());
+        assert!(decode_legacy_assignment_body_v1(br#"{"task":{"taskId":1,"nodeControlV1":{}},"task":{"taskId":2}}"#).is_err());
+        assert!(decode_legacy_assignment_body_v1(br#"{"task":{"taskId":1,"taskId":2}}"#).is_err());
     }
 }
