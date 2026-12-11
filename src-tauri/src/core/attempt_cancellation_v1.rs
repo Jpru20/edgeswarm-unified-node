@@ -9,13 +9,17 @@ pub struct CancelToken(Arc<AtomicBool>);
 impl CancelToken{pub fn cancelled(&self)->bool{self.0.load(Ordering::Acquire)}}
 struct Entry{binding:AttemptBinding,token:CancelToken}
 #[derive(Default)]
-pub struct ActiveAttempts{entries:Mutex<BTreeMap<String,Entry>>}
+struct State{entries:BTreeMap<String,Entry>,admission_closed:bool}
+#[derive(Default)]
+pub struct ActiveAttempts{state:Mutex<State>}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum CancelAction{AbortExactRequest,StopDedicatedWorker,FenceAndDrain}
 impl ActiveAttempts{
     pub fn register(&self,binding:AttemptBinding)->Result<CancelToken,String>{
         binding.validate()?;
-        let mut e=self.entries.lock().map_err(|_|"attempt_registry_poisoned")?;
+        let mut state=self.state.lock().map_err(|_|"attempt_registry_poisoned")?;
+        if state.admission_closed{return Err("worker_admission_closed".into());}
+        let e=&mut state.entries;
         if e.contains_key(&binding.task_id){return Err("attempt_already_registered".into());}
         let token=CancelToken(Arc::new(AtomicBool::new(false)));
         e.insert(binding.task_id.clone(),Entry{binding,token:token.clone()});
@@ -24,23 +28,34 @@ impl ActiveAttempts{
     pub fn cancel_exact(&self,binding:&AttemptBinding,per_request_abort_certified:bool,
         dedicated_single_slot_worker:bool)->Result<CancelAction,String>{
         binding.validate()?;
-        let e=self.entries.lock().map_err(|_|"attempt_registry_poisoned")?;
-        let active=e.get(&binding.task_id).ok_or("cancel_attempt_not_local")?;
+        let mut state=self.state.lock().map_err(|_|"attempt_registry_poisoned")?;
+        let active=state.entries.get(&binding.task_id).ok_or("cancel_attempt_not_local")?;
         if active.binding!=*binding{return Err("cancel_attempt_stale".into());}
         active.token.0.store(true,Ordering::Release);
         // The entire process may be stopped only if it is independently
         // certified/owned as a dedicated single-slot worker and no other work
         // is registered. Shared/uncertified engines drain instead.
         Ok(if per_request_abort_certified{CancelAction::AbortExactRequest}
-            else if dedicated_single_slot_worker&&e.len()==1{CancelAction::StopDedicatedWorker}
+            else if dedicated_single_slot_worker&&state.entries.len()==1{
+                state.admission_closed=true;
+                CancelAction::StopDedicatedWorker
+            }
             else{CancelAction::FenceAndDrain})
     }
     pub fn finish(&self,binding:&AttemptBinding)->Result<(),String>{
-        let mut e=self.entries.lock().map_err(|_|"attempt_registry_poisoned")?;
+        let mut state=self.state.lock().map_err(|_|"attempt_registry_poisoned")?;
+        let e=&mut state.entries;
         if e.get(&binding.task_id).map_or(true,|x|x.binding!=*binding){
             return Err("finish_attempt_stale".into());
         }
         e.remove(&binding.task_id);
+        Ok(())
+    }
+    // Called only by the owner after process cleanup and a verified restart.
+    pub fn reopen_after_verified_restart(&self,ready_verified:bool)->Result<(),String>{
+        let mut state=self.state.lock().map_err(|_|"attempt_registry_poisoned")?;
+        if !ready_verified||!state.entries.is_empty(){return Err("worker_restart_not_verified".into());}
+        state.admission_closed=false;
         Ok(())
     }
 }
@@ -64,5 +79,11 @@ mod tests{
         a.finish(&b2).unwrap();
         assert_eq!(a.cancel_exact(&newer,false,true).unwrap(),CancelAction::StopDedicatedWorker);
         assert!(t3.cancelled());
+        assert_eq!(a.register(b("3")).err().as_deref(),Some("worker_admission_closed"));
+        assert!(a.reopen_after_verified_restart(true).is_err());
+        a.finish(&newer).unwrap();
+        assert!(a.reopen_after_verified_restart(false).is_err());
+        a.reopen_after_verified_restart(true).unwrap();
+        assert!(a.register(b("3")).is_ok());
     }
 }

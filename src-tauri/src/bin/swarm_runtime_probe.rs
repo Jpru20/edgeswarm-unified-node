@@ -84,12 +84,98 @@ fn selftest()->Result<(),String>{
     if out!=StreamOutcome::Cancelled{return Err("cancel_not_observed".into());}
     m.stop()?;
     // The same port must be reusable after cancellation/stop.
-    let mut restarted=ManagedCandidate::start_mock(exe,port,false,Duration::from_secs(5))?;
+    let mut restarted=ManagedCandidate::start_mock(exe.clone(),port,false,Duration::from_secs(5))?;
     expect_answer(&restarted.complete_smoke()?)?;
     restarted.stop()?;
     println!("MANAGED_MOCK_RUNTIME=PASS");
+    signed_control_selftest(exe)?;
     Ok(())
 }
+
+fn signed_control_selftest(exe:PathBuf)->Result<(),String>{
+    use edgeswarm_unified_node_lib::core::{
+        node_control_client_v1::{ControlClient,ControlStore,FreshControl},
+        node_control_v1::{decide,Inputs,LocalIntent,Mode,Plan,Worker},
+        node_control_wire_v1::{ControlPoll,ControlWire,SignedControl},
+        result_signing::{recover_eip191_signer_v1,sign_eip191_message_v1},
+    };
+    use std::{fs,thread,time::{SystemTime,UNIX_EPOCH}};
+    const DEVICE_KEY:&str="0000000000000000000000000000000000000000000000000000000000000001";
+    const DEVICE:&str="0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
+    const SERVER_KEY:&str="0000000000000000000000000000000000000000000000000000000000000002";
+    const SERVER:&str="0x2b5ad5c4795c026514f8317c7a215e218dccd6cf";
+    fn poll(store:&ControlStore,mode:&'static str,revision:u64,epoch:u64,intent:LocalIntent)
+        ->Result<FreshControl,String>{
+        let listener=TcpListener::bind(("127.0.0.1",0)).map_err(|e|e.to_string())?;
+        let port=listener.local_addr().map_err(|e|e.to_string())?.port();
+        let server=thread::spawn(move||->Result<(),String>{
+            let (mut socket,_)=listener.accept().map_err(|e|e.to_string())?;
+            socket.set_read_timeout(Some(Duration::from_secs(3))).map_err(|e|e.to_string())?;
+            let mut reader=BufReader::new(&mut socket);
+            let mut line=String::new();reader.read_line(&mut line).map_err(|e|e.to_string())?;
+            if !line.starts_with("POST /v1/node/control/poll "){return Err("fixture_control_path".into());}
+            let mut length=0usize;let mut auth=false;
+            loop{
+                line.clear();
+                if reader.read_line(&mut line).map_err(|e|e.to_string())?==0{return Err("fixture_control_eof".into());}
+                if line.trim().is_empty(){break;}
+                if let Some((k,v))=line.split_once(':'){
+                    if k.eq_ignore_ascii_case("content-length"){length=v.trim().parse().map_err(|_|"fixture_control_length")?;}
+                    if k.eq_ignore_ascii_case("authorization"){auth=v.trim()=="Bearer fixture";}
+                }
+            }
+            if !auth||length>65536{return Err("fixture_control_auth_or_size".into());}
+            let mut bytes=vec![0;length];reader.read_exact(&mut bytes).map_err(|e|e.to_string())?;drop(reader);
+            let body:Value=serde_json::from_slice(&bytes).map_err(|_|"fixture_control_json")?;
+            let p:ControlPoll=serde_json::from_value(body["poll"].clone()).map_err(|_|"fixture_control_poll")?;
+            if recover_eip191_signer_v1(&p.message()?,body["signature"].as_str().ok_or("fixture_control_signature")?)?!=DEVICE{
+                return Err("fixture_control_wallet".into());
+            }
+            let now=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"fixture_control_clock")?.as_millis() as u64;
+            let w=ControlWire{version:"node-control-snapshot-v1".into(),hardware_id:p.hardware_id,
+                revision,lease_epoch:epoch,mode:mode.into(),operation:"none".into(),
+                command_id:Some(format!("{revision:032x}")),maintenance_granted:false,request_nonce:p.nonce,
+                issued_at_ms:now,expires_at_ms:now+30_000};
+            let signature=sign_eip191_message_v1(&w.message()?,SERVER_KEY)?;
+            let raw=serde_json::to_vec(&SignedControl{snapshot:w,signature}).map_err(|_|"fixture_control_json")?;
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",raw.len()).map_err(|e|e.to_string())?;
+            socket.write_all(&raw).map_err(|e|e.to_string())
+        });
+        let result=ControlClient::new_loopback_fixture(port)?.poll(store,DEVICE,DEVICE_KEY,"fixture",intent);
+        server.join().map_err(|_|"fixture_control_server_panicked")??;
+        result
+    }
+    let dir=env::temp_dir().join(format!("swarm-control-probe-{}",uuid::Uuid::new_v4()));
+    let hw="a".repeat(64);
+    {
+        let store=ControlStore::open(&dir,&hw,SERVER)?;
+        let a=poll(&store,"active",1,0,LocalIntent::Running)?;
+        if decide(Inputs{hardware_id:&hw,local_intent:LocalIntent::Running,verified_snapshot:Some(&a.snapshot),
+            control_fresh:a.fresh(),maintenance_granted:a.maintenance_granted(),worker:Worker::Stopped,
+            active_attempts:0,journal:None})!=Plan::StartApprovedWorker{return Err("control_probe_start_denied".into());}
+        let mut m=ManagedCandidate::start_mock(exe.clone(),free_port()?,false,Duration::from_secs(5))?;
+        expect_answer(&m.complete_smoke()?)?;
+        let q=poll(&store,"quarantined",2,1,LocalIntent::Running)?;
+        if decide(Inputs{hardware_id:&hw,local_intent:LocalIntent::Running,verified_snapshot:Some(&q.snapshot),
+            control_fresh:q.fresh(),maintenance_granted:q.maintenance_granted(),worker:Worker::ApprovedReady,
+            active_attempts:1,journal:None})!=Plan::QuarantineStop{return Err("control_probe_quarantine_plan".into());}
+        m.stop()?;
+        if m.complete_smoke().is_ok(){return Err("control_probe_worker_survived_stop".into());}
+    }
+    {
+        let store=ControlStore::open(&dir,&hw,SERVER)?;
+        let saved=store.saved()?.ok_or("control_probe_snapshot_missing")?;
+        if saved.mode!=Mode::Quarantined{return Err("control_probe_quarantine_not_persisted".into());}
+        let a=poll(&store,"active",3,1,LocalIntent::UserStopped)?;
+        if decide(Inputs{hardware_id:&hw,local_intent:LocalIntent::UserStopped,verified_snapshot:Some(&a.snapshot),
+            control_fresh:a.fresh(),maintenance_granted:a.maintenance_granted(),worker:Worker::Stopped,
+            active_attempts:0,journal:None})!=Plan::KeepStopped{return Err("control_probe_local_stop_overridden".into());}
+    }
+    fs::remove_dir_all(dir).map_err(|_|"control_probe_cleanup")?;
+    println!("SIGNED_CONTROL_OWNED_WORKER_QUARANTINE=PASS");
+    Ok(())
+}
+
 fn real(engine:&str,sha:&str)->Result<(),String>{
     let root=PathBuf::from("/mnt/swarm-inference-lab");
     let inputs=match engine{

@@ -48,11 +48,22 @@ jobs:
           cargo test --locked --no-default-features --features dev-tools --lib node_control_client_v1 -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib attempt_cancellation_v1 -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib node_control_v1 -- --nocapture
+      - name: Fingerprint the Linux development artifact
+        if: runner.os == 'Linux'
+        working-directory: src-tauri/target/debug
+        shell: bash
+        run: |
+          sha256sum swarm-runtime-probe | tee swarm-runtime-probe.sha256
+          printf '%s\n' "$GITHUB_SHA" > swarm-runtime-probe.source.txt
+          file swarm-runtime-probe
       - name: Upload Linux-only development probe
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: swarm-runtime-probe-linux-x64-development
-          path: src-tauri/target/debug/swarm-runtime-probe
+          path: |
+            src-tauri/target/debug/swarm-runtime-probe
+            src-tauri/target/debug/swarm-runtime-probe.sha256
+            src-tauri/target/debug/swarm-runtime-probe.source.txt
           retention-days: 7
           if-no-files-found: error

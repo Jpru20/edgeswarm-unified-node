@@ -1,0 +1,5 @@
+# Combined supervisor development smoke
+
+The dev-only executable now exercises the signed HTTP control client, persistent state and actual owned child-process manager together. A local fixture signs an active snapshot, the shared policy permits the mock worker to start, a subsequent signed quarantine stops the owned child, and reopening the durable store retains quarantine. A later signed resume cannot override local STOP. No real credentials, production URLs, or customer data. The separate cancellation registry closes admission atomically before returning an entire-dedicated-worker stop action, so a concurrent registration cannot invalidate the safety decision.
+
+CI uploads only the Linux development probe with its SHA-256 and source commit. The real Blackwell test must use the existing isolated lab accounts and dedicated systemd cgroups. No candidate engine is wired into the live task loop. Physical validation of the actual engines and full staging integration of the backend's auth, database, scheduler, funding, recovery, provisioning, native process supervisors and release trust remain required. Do not treat this smoke as production certification.
