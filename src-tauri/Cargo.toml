@@ -269,3 +269,8 @@ required-features = ["dev-tools"]
 name = "wallet_heartbeat_probe"
 path = "src/bin/wallet_heartbeat_probe.rs"
 required-features = ["dev-tools"]
+
+[[bin]]
+name = "swarm-runtime-probe"
+path = "src/bin/swarm_runtime_probe.rs"
+required-features = ["dev-tools"]

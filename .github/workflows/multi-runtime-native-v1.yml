@@ -1,0 +1,50 @@
+name: Unified runtime native development build
+on:
+  push:
+    branches:
+      - feature/multi-runtime-v1-20261211
+    paths:
+      - 'src-tauri/src/runtime/**'
+      - 'src-tauri/src/bin/swarm_runtime_probe.rs'
+      - 'src-tauri/src/core/node_control_wire_v1.rs'
+      - 'src-tauri/src/core/idle_provisioning_v1.rs'
+      - 'src-tauri/src/core/mod.rs'
+      - 'src-tauri/Cargo.toml'
+      - '.github/workflows/multi-runtime-native-v1.yml'
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux native build prerequisites
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libudev-dev libssl-dev libxdo-dev
+      - name: Build development probe (no desktop release)
+        working-directory: src-tauri
+        run: cargo build --locked --no-default-features --features dev-tools --bin swarm-runtime-probe
+      - name: Exercise actual managed child, HTTP, streaming and restart
+        working-directory: src-tauri
+        run: cargo run --locked --no-default-features --features dev-tools --bin swarm-runtime-probe -- --selftest
+      - name: Test runtime and context modules
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          cargo test --locked --no-default-features --features dev-tools --lib runtime:: -- --nocapture
+      - name: Upload Linux-only development probe
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: swarm-runtime-probe-linux-x64-development
+          path: src-tauri/target/debug/swarm-runtime-probe
+          retention-days: 7
+          if-no-files-found: error
