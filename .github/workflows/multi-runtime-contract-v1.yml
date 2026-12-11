@@ -1,0 +1,31 @@
+name: Multi-runtime contract (development only)
+on:
+  push:
+    branches:
+      - feature/multi-runtime-v1-20261211
+    paths:
+      - 'src-tauri/src/runtime/multi_runtime_v1.rs'
+      - '.github/workflows/multi-runtime-contract-v1.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    name: Contract tests - ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and run standalone Rust contract
+        shell: bash
+        run: |
+          rustc --version
+          rustc --edition=2021 --test src-tauri/src/runtime/multi_runtime_v1.rs -o multi-runtime-test.exe
+          ./multi-runtime-test.exe --nocapture
