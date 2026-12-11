@@ -539,7 +539,7 @@ fn download_artifact_v1(
         return Ok(root.join(&artifact.filename));
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let newly_managed = matches!(
         fs::symlink_metadata(root.join(&artifact.filename)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound
@@ -650,6 +650,10 @@ fn download_artifact_v1(
     #[cfg(target_os = "windows")]
     if newly_managed {
         crate::core::windows_model_retirement_v177::record_new_download(root, artifact);
+    }
+    #[cfg(target_os = "macos")]
+    if newly_managed {
+        crate::core::macos_model_retirement_v177::record_new_download(root, artifact);
     }
     Ok(installed)
 }

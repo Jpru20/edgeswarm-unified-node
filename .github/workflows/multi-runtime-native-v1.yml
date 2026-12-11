@@ -12,6 +12,10 @@ on:
       - 'src-tauri/src/core/attempt_cancellation_v1.rs'
       - 'src-tauri/src/core/idle_provisioning_v1.rs'
       - 'src-tauri/src/core/mod.rs'
+      - 'src-tauri/src/core/macos_model_retirement_v177.rs'
+      - 'src-tauri/src/core/signed_model_registry.rs'
+      - 'src-tauri/src/core/model_provisioning.rs'
+      - 'src-tauri/src/core/node_service.rs'
       - 'src-tauri/Cargo.toml'
       - '.github/workflows/multi-runtime-native-v1.yml'
 permissions:
@@ -48,6 +52,8 @@ jobs:
           cargo test --locked --no-default-features --features dev-tools --lib node_control_client_v1 -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib attempt_cancellation_v1 -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib node_control_v1 -- --nocapture
+          cargo test --locked --no-default-features --features dev-tools --lib signed_model_registry -- --nocapture
+          cargo test --locked --no-default-features --features dev-tools --lib model_retirement_v177 -- --nocapture
       - name: Fingerprint the Linux development artifact
         if: runner.os == 'Linux'
         working-directory: src-tauri/target/debug

@@ -1,0 +1,7 @@
+# macOS release-source retirement reconciliation
+
+Ported the exact Mac-specific signed-retirement module and release documentation from macOS v1.8.0 RC1 (2de61aff1a5d8ba3256ab4d0d752b578e5912822). Both platform-specific directive fields now exist in the shared signed registry, defaulting to empty, with the original independent validators. The combined registry intentionally rejects malformed directives for either platform; valid Windows and Mac directives cannot authorize deletion on the other platform. Linux does not run either deletion path. The existing Mac ownership receipts, grace policy and withdrawal checks are retained, not replaced by a generic delete operation.
+
+The platform-specific node-service functions were checked to be byte-identical after the Windows/Mac module and field substitutions. Both versions are retained with their target_os guards. Only the matching download/activation/idle-retirement hooks are extended to macOS. The current Mac runtime manifest entry already matches the released Mac entry exactly, so no runtime hash or release configuration was changed.
+
+This reconciles the known Mac-only retirement work, not the entire diverged release. Native build/unit tests, remaining funding/retrieval/reasoning/packaging differences, actual Mac hardware, live signed registry and application-update regression are still required before release. No deletion, manifest publication, installer, release tag or production operation was performed.

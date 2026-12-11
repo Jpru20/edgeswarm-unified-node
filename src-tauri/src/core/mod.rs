@@ -45,6 +45,8 @@ pub(crate) mod dynamic_funding_v176;
 pub(crate) mod linux_update_v181;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows_model_retirement_v177;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_model_retirement_v177;
 pub mod real_capacity_certification;
 pub mod result_signing;
 pub mod start_credential_policy;

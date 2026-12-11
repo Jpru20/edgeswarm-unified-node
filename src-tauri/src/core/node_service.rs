@@ -1134,6 +1134,11 @@ fn sync_recommended_model_pack_v171(
             .files
             .iter()
             .filter(|artifact| {
+                #[cfg(target_os = "macos")]
+                if crate::core::macos_model_retirement_v177::skip_retired_download(state, artifact) {
+                    println!("MODEL_RETIRED_DOWNLOAD_SKIPPED={}", artifact.filename);
+                    return false;
+                }
                 #[cfg(target_os = "windows")]
                 if crate::core::windows_model_retirement_v177::skip_retired_download(state, artifact) {
                     println!("MODEL_RETIRED_DOWNLOAD_SKIPPED={}", artifact.filename);
@@ -2711,6 +2716,101 @@ fn note_retirement_activation_v177(active: &str, enabled: &mut bool) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn retire_idle_model_v177(
+    registry: &crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
+    state: &NodeState,
+    active: &str,
+    runtime: &ManagedLlamaProcess,
+    llama: &ProductionLlamaClient,
+    heartbeat: &mut ProductionHeartbeatV1,
+    http: &Client,
+    auth_client: &SupabaseAuthClient,
+    auth: &mut crate::core::production_task_http::LocalAuth,
+    hardware: &str,
+    worker: &str,
+    stop: &AtomicBool,
+) -> Result<bool, String> {
+    use crate::core::macos_model_retirement_v177 as retirement;
+    let preflight = (|| -> Result<_, String> {
+        let active_path = if registry.payload.macos_model_retirements_v177.is_empty() {
+            // A fresh cancellation clears any old grace state without probing.
+            std::path::PathBuf::new()
+        } else {
+            llama.health_check()?;
+            let client = Client::builder().no_proxy().timeout(Duration::from_secs(5))
+                .build().map_err(|_| "retirement_health_client_failed".to_string())?;
+            let props: Value = client.get(format!("{}/props", runtime.base_url())).send()
+                .and_then(|r| r.error_for_status()).and_then(|r| r.json())
+                .map_err(|_| "retirement_runtime_props_unavailable".to_string())?;
+            std::path::PathBuf::from(props["model_path"].as_str()
+                .ok_or("retirement_active_model_path_missing")?)
+        };
+        retirement::observe(registry, state, active, &active_path)
+    })();
+    let candidate = match preflight {
+        Ok(Some(candidate)) => candidate,
+        Ok(None) => return Ok(false),
+        Err(error) => {
+            println!("MODEL_RETIREMENT_PREFLIGHT_DEFERRED={error}");
+            // No assignment withdrawal occurred. Invalidate grace and keep
+            // normal customer inference independent of retirement bookkeeping.
+            if let Err(reset_error) = retirement::note_activation("") {
+                println!("MODEL_RETIREMENT_GRACE_RESET_FAILED={reset_error}");
+            }
+            return Ok(false);
+        }
+    };
+    heartbeat.refresh_update_lifecycle_v1();
+    if heartbeat.status != "online" || stop.load(Ordering::Acquire)
+        || heartbeat.model_id.as_deref() != Some(active) {
+        return Ok(false);
+    }
+    if let Err(error) = send_heartbeat(http, auth_client, auth, heartbeat) {
+        println!("MODEL_RETIREMENT_HEARTBEAT_DEFERRED={error}");
+        return Ok(false);
+    }
+    let grant = crate::core::production_task_http::begin_idle_model_migration_v1(
+        http, auth_client, auth, hardware, worker, active, &candidate.retired_model);
+    match grant {
+        Ok(false) => return Ok(false),
+        Err(error) => {
+            // A lost reply might already have withdrawn the device.
+            send_heartbeat(http, auth_client, auth, heartbeat)?;
+            println!("MODEL_RETIREMENT_PERMIT_ERROR={error}");
+            return Ok(false);
+        }
+        Ok(true) => {}
+    }
+    if stop.load(Ordering::Acquire) { return Ok(false); }
+    let retired = candidate.retired_model.clone();
+    let result = llama.health_check().and_then(|_| candidate.delete_after_withdrawal(stop));
+    match result {
+        Ok(bytes) => {
+            println!("MODEL_RETIRED={retired} BYTES_FREED={bytes}");
+            // Caller rebuilds the certified roster before readmission.
+            Ok(true)
+        }
+        Err(error) => {
+            println!("MODEL_RETIREMENT_DEFERRED={error}");
+            // The replacement is unchanged. Do not advertise it until its
+            // runtime is healthy; a failed health check keeps the fence shut.
+            llama.health_check()?;
+            send_heartbeat(http, auth_client, auth, heartbeat)?;
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn note_retirement_activation_v177(active: &str, enabled: &mut bool) {
+    if let Err(error) = crate::core::macos_model_retirement_v177::note_activation(active) {
+        // Retirement bookkeeping must never block ordinary inference.
+        *enabled = false;
+        println!("MODEL_RETIREMENT_DISABLED={error}");
+    }
+}
+
 pub fn run_node_service(
     stop: Arc<AtomicBool>,
     mut wallet_password: Zeroizing<String>,
@@ -3002,9 +3102,9 @@ pub fn run_node_service(
 
     let mut active_selected_model = base_heartbeat.model_id.clone();
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let mut retirement_bookkeeping_ok_v177 = true;
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     if let Some(active) = active_selected_model.as_deref() {
         note_retirement_activation_v177(active, &mut retirement_bookkeeping_ok_v177);
     }
@@ -3570,7 +3670,7 @@ pub fn run_node_service(
                                         if stop.load(Ordering::Acquire) {
                                             return Ok(());
                                         }
-                                        #[cfg(target_os = "windows")]
+                                        #[cfg(any(target_os = "windows", target_os = "macos"))]
                                         note_retirement_activation_v177(&plan.target, &mut retirement_bookkeeping_ok_v177);
                                         // Drop only the managed local runtime, not provider
                                         // credentials, desired state, or installed artifacts.
@@ -3585,7 +3685,7 @@ pub fn run_node_service(
                                             }
                                             Err(error) => {
                                                 println!("MODEL_MIGRATION_TARGET_FAILED={error}");
-                                                #[cfg(target_os = "windows")]
+                                                #[cfg(any(target_os = "windows", target_os = "macos"))]
                                                 note_retirement_activation_v177(&previous, &mut retirement_bookkeeping_ok_v177);
                                                 next_registry_refresh_v177 = Instant::now() + Duration::from_secs(1800);
                                                 let fallback_limit = certified_concurrency_for_model_v1(&state, &previous);
@@ -3631,7 +3731,7 @@ pub fn run_node_service(
                         }
                         Ok((None, _fresh)) => {
                             println!("MODEL_REGISTRY_REFRESHED_NO_SWITCH=true");
-                            #[cfg(target_os = "windows")]
+                            #[cfg(any(target_os = "windows", target_os = "macos"))]
                             if retirement_bookkeeping_ok_v177 {
                                 if let (Some(runtime), Some(client)) = (_managed_llama.as_ref(), llama.as_ref()) {
                                     match retire_idle_model_v177(
@@ -3884,7 +3984,7 @@ pub fn run_node_service(
             );
 
             if switch_required_v1 {
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 note_retirement_activation_v177(batch_model_id_v1, &mut retirement_bookkeeping_ok_v177);
                 if env::var("EDGESWARM_LLAMA_BASE_URL")
                     .ok()
