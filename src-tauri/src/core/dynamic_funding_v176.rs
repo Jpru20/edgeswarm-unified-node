@@ -17,7 +17,7 @@ impl Usage {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Frame { sequence: u64, usage: Usage, elapsed: u64 }
 impl Frame {
     fn event(&self) -> &'static str {
@@ -168,9 +168,7 @@ fn retrieval_delivery_compatible_v176(
     }
 }
 
-impl FundingSessionV176 {
-    pub(crate) fn start(task: &TaskEnvelope, base: &str, auth: &LocalAuth, hardware: &str,
-        execution: &str, node_stop: &Arc<AtomicBool>, ceiling_ms: Option<u64>) -> Result<Self,String> {
+fn checked_delivery(task:&TaskEnvelope)->Result<(u64,u64),String>{
         let d=task.dynamic_funding_v176.as_ref().ok_or("funding_delivery_missing")?;
         if !node_enabled(task.selected_model.as_deref()) ||
             d["protocol"].as_str()!=Some(PROTOCOL) || d["status"].as_str()!=Some("funded") ||
@@ -183,12 +181,68 @@ impl FundingSessionV176 {
         }
         let grant=d["authorizedOutputBillingTokens"].as_u64().filter(|n|*n<=u64::MAX/4).ok_or("funding_initial_grant_invalid")?;
         let interval=d["progressIntervalMs"].as_u64().filter(|n|(100..=60_000).contains(n)).ok_or("funding_progress_interval_invalid")?;
+    Ok((grant,interval))
+}
+
+impl FundingSessionV176 {
+    pub(crate) fn start(task: &TaskEnvelope, base: &str, auth: &LocalAuth, hardware: &str,
+        execution: &str, node_stop: &Arc<AtomicBool>, ceiling_ms: Option<u64>) -> Result<Self,String> {
+        let (grant,interval)=checked_delivery(task)?;
         let auth_client=SupabaseAuthClient::from_env()?;
         let http=Client::builder().timeout(Duration::from_secs(15)).build().map_err(|_|"funding_http_client_failed".to_string())?;
         let mut auth=auth.clone(); let task_id=task.task_id.clone(); let hardware=hardware.to_owned(); let exec=execution.to_owned();
         Self::start_with(base,grant,interval,execution,node_stop.clone(),ceiling_ms.unwrap_or(900_000),move |frame| {
             let body=frame.body(&task_id,&auth.provider_email,&hardware,&exec);
             send_frame(&http,&auth_client,&mut auth,&body)
+        })
+    }
+
+
+    /// Controlled funding uses the exact original lease and the existing
+    /// runtime control loop. Never start from the unsigned delivery grant;
+    /// the first signed progress handshake authorizes the initial allowance.
+    /// No legacy retry/fallback for controlled tasks. Development only.
+    #[cfg(any(test, feature="dev-tools"))]
+    pub(crate) fn start_controlled(
+        assignment:super::controlled_attempt_transport_v1::BoundAssignment,
+        transport:super::controlled_attempt_transport_v1::AttemptTransport,
+        base:&str,auth:&LocalAuth,private_key:zeroize::Zeroizing<String>,
+        execution:&str,node_stop:&Arc<AtomicBool>,ceiling_ms:Option<u64>
+    )->Result<Self,String>{
+        use super::controlled_attempt_transport_v1::{EventPayload,PreparedEvent};
+        let (_,interval)=checked_delivery(assignment.task())?;
+        let auth_client=SupabaseAuthClient::from_env()?;
+        let mut auth=auth.clone();
+        let exec=execution.to_owned();
+        let mut outstanding:Option<(Frame,PreparedEvent)>=None;
+        let mut confirmed=0;
+        Self::start_with(base,0,interval,execution,node_stop.clone(),ceiling_ms.unwrap_or(900_000),move |frame|{
+            if let Some((old,_))=outstanding.as_ref(){
+                if old.sequence==frame.sequence&&old!=frame{return Err(SendError::Fenced);}
+            }
+            if outstanding.as_ref().map_or(true,|(old,_)|old.sequence!=frame.sequence){
+                let prepared=assignment.prepare(&exec,frame.sequence,EventPayload::FundedProgress{
+                    output_chars:frame.usage.raw,output_billing_chars:frame.usage.billing,elapsed_ms:frame.elapsed
+                },private_key.as_str()).map_err(|_|SendError::Fenced)?;
+                outstanding=Some((frame.clone(),prepared));
+            }
+            let (_,prepared)=outstanding.as_ref().ok_or(SendError::Fenced)?;
+            for attempt in 0..2{
+                let reply=transport.send(prepared,&auth.access_token).map_err(|_|SendError::Retry)?;
+                if reply.status==401&&attempt==0{
+                    let old=auth.access_token.clone();
+                    auth=production_task_http::refresh_auth(&auth_client,&old).map_err(|_|SendError::Retry)?;
+                    continue;
+                }
+                if matches!(reply.status,408|425|429)||reply.status>=500{return Err(SendError::Retry);}
+                let ack=prepared.existing_funding_ack(&reply).map_err(|_|SendError::Fenced)?;
+                let receipt=Receipt::parse(&ack,frame,&exec).map_err(|_|SendError::Fenced)?;
+                let grant=receipt.grant.ok_or(SendError::Fenced)?;
+                if grant<confirmed{return Err(SendError::Fenced);}
+                confirmed=grant;
+                return Ok(ack);
+            }
+            Err(SendError::Retry)
         })
     }
 

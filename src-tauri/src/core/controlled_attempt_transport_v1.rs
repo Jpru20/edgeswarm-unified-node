@@ -1,6 +1,6 @@
 //! Development-only bound task envelope and signed event HTTP path.
-//! Does not dispatch customer tasks, acknowledge a completed result, extend
-//! dynamic funding or bypass any existing production transport.
+//! Does not dispatch customer tasks or acknowledge a completed result.
+//! Supports the development-only signed dynamic-funding transport.
 #![allow(dead_code)]
 use super::{
     node_control_wire_v1::{AttemptBinding,AttemptEvent,digest},
@@ -48,20 +48,29 @@ impl BoundAssignment{
     // Retry callers reuse the exact PreparedEvent, never reconstruct against a new lease.
     pub fn prepare(&self,execution_id:&str,sequence:u64,kind:EventPayload,key:&str)
         ->Result<PreparedEvent,String>{
+        let funding=self.task.dynamic_funding_v176.is_some();
+        match &kind {
+            EventPayload::Started{..}|EventPayload::Progress{..} if funding=>
+                return Err("controlled_funding_measurement_required".into()),
+            EventPayload::FundedProgress{..} if !funding=>
+                return Err("controlled_funding_delivery_missing".into()),
+            _=>{}
+        }
         let (event,payload)=kind.parts(sequence)?;
         let bytes=serde_json::to_vec(&payload).map_err(|_|"controlled_event_encode")?;
         if bytes.len()>MAX_PAYLOAD{return Err("controlled_event_payload_too_large".into());}
         let signed=AttemptEvent{binding:self.binding.clone(),event:event.into(),execution_id:execution_id.into(),
             sequence,payload_sha256:digest(&bytes)};
         let signature=signed.sign(&bytes,key)?;
-        let wire=SignedEvent{event:signed,signature,payload_base64:STANDARD.encode(&bytes)};
+        let wire=SignedEvent{event:signed.clone(),signature,payload_base64:STANDARD.encode(&bytes)};
         let body=serde_json::to_vec(&wire).map_err(|_|"controlled_event_encode")?;
-        Ok(PreparedEvent{body})
+        Ok(PreparedEvent{body,event:signed})
     }
 }
 pub enum EventPayload{
     Started{elapsed_ms:u64},
     Progress{output_chars:u64,elapsed_ms:u64},
+    FundedProgress{output_chars:u64,output_billing_chars:u64,elapsed_ms:u64},
     SearchClaim{query_sha256:String},
     CancelAck{stopped:bool},
 }
@@ -73,6 +82,11 @@ impl EventPayload{
                 Ok(("generation.started",json!({"outputChars":0,"elapsedMs":elapsed_ms}))),
             Self::Progress{output_chars,elapsed_ms} if seq>1&&output_chars<=10_000_000&&elapsed_ms<=MAX_SAFE_INT=>
                 Ok(("generation.progress",json!({"outputChars":output_chars,"elapsedMs":elapsed_ms}))),
+            Self::FundedProgress{output_chars,output_billing_chars,elapsed_ms}
+                if output_chars<=10_000_000&&output_billing_chars<=output_chars*6+15&&elapsed_ms<=MAX_SAFE_INT&&
+                    (seq>1||(output_chars==0&&output_billing_chars==0))=>
+                Ok((if seq==1{"generation.started"}else{"generation.progress"},
+                    json!({"outputChars":output_chars,"outputBillingChars":output_billing_chars,"elapsedMs":elapsed_ms}))),
             Self::SearchClaim{query_sha256} if seq<=8&&query_sha256.len()==64&&
                 query_sha256.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))=>
                 Ok(("search.claim",json!({"querySha256":query_sha256}))),
@@ -88,9 +102,35 @@ struct SignedEvent{
     signature:String,
     payload_base64:String,
 }
-pub struct PreparedEvent{body:Vec<u8>}
+pub struct PreparedEvent{body:Vec<u8>,event:AttemptEvent}
 impl PreparedEvent{
     pub fn exact_body(&self)->&[u8]{&self.body}
+
+    // Match the exact signed request, not just the task or current execution.
+    // The existing controller consumes its own legacy receipt shape only
+    // after this controlled response has been independently validated.
+    pub(crate) fn existing_funding_ack(&self,reply:&EventReply)->Result<Value,String>{
+        let v=&reply.body;
+        let binding:AttemptBinding=serde_json::from_value(v["nodeControlV1"].clone())
+            .map_err(|_|"controlled_funding_ack_binding_missing")?;
+        if reply.status!=200||v["ok"].as_bool()!=Some(true)||binding!=self.event.binding||
+            v["requestPayloadSha256"].as_str()!=Some(self.event.payload_sha256.as_str())||
+            v["event"].as_str()!=Some(self.event.event.as_str())||
+            v["sequence"].as_u64()!=Some(self.event.sequence){
+            return Err("controlled_funding_ack_identity_mismatch".into());
+        }
+        let f=&v["funding"];
+        if f["protocol"].as_str()!=Some("dynamic-funding-v176")||
+            !matches!(f["status"].as_str(),Some("funded"|"funding_limited"))||
+            f["executionId"].as_str()!=Some(self.event.execution_id.as_str())||
+            f["sequence"].as_u64()!=Some(self.event.sequence)||
+            f["authorizedOutputBillingTokens"].as_u64().map_or(true,|x|x>MAX_SAFE_INT)||
+            f["reloadRequired"].as_bool().is_none(){
+            return Err("controlled_funding_receipt_invalid".into());
+        }
+        Ok(json!({"ok":true,"event":self.event.event,"sequence":self.event.sequence,
+            "executionId":self.event.execution_id,"dynamicFundingV176":f}))
+    }
 }
 #[derive(Debug)]
 pub struct EventReply{pub status:u16,pub body:Value}
@@ -190,4 +230,25 @@ mod tests{
         assert_eq!(r.body["reason"],"node_control_attempt_fenced");
         server.join().unwrap();
     }
+    #[test]fn funding_ack_binds_exact_measurement_and_lease(){
+        let mut v=task();
+        v["dynamicFundingV176"]=json!({"protocol":"dynamic-funding-v176","status":"funded"});
+        let a=BoundAssignment::from_task_value(v,&"a".repeat(64)).unwrap();
+        assert!(a.prepare("exec",1,EventPayload::Started{elapsed_ms:0},KEY).is_err());
+        let p=a.prepare("exec",1,EventPayload::FundedProgress{output_chars:0,output_billing_chars:0,elapsed_ms:0},KEY).unwrap();
+        let body=json!({"ok":true,"sequence":1,"event":"generation.started","nodeControlV1":a.binding(),
+            "requestPayloadSha256":p.event.payload_sha256,"funding":{"protocol":"dynamic-funding-v176",
+            "status":"funded","authorizedOutputBillingTokens":200,"reloadRequired":false,
+            "sequence":1,"executionId":"exec"}});
+        assert_eq!(p.existing_funding_ack(&EventReply{status:200,body:body.clone()}).unwrap()
+            ["dynamicFundingV176"]["authorizedOutputBillingTokens"],200);
+        let mut wrong=body.clone();wrong["nodeControlV1"]["leaseId"]=json!("01234567-89ab-4cde-8fab-0123456789ac");
+        assert!(p.existing_funding_ack(&EventReply{status:200,body:wrong}).is_err());
+        let mut wrong=body.clone();wrong["requestPayloadSha256"]=json!("f".repeat(64));
+        assert!(p.existing_funding_ack(&EventReply{status:200,body:wrong}).is_err());
+        let mut wrong=body.clone();wrong["funding"]["status"]=json!("funding_unconfirmed");
+        assert!(p.existing_funding_ack(&EventReply{status:200,body:wrong}).is_err());
+        assert!(p.existing_funding_ack(&EventReply{status:409,body}).is_err());
+    }
+
 }
