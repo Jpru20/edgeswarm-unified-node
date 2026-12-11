@@ -7,6 +7,9 @@ on:
       - 'src-tauri/src/runtime/**'
       - 'src-tauri/src/bin/swarm_runtime_probe.rs'
       - 'src-tauri/src/core/node_control_wire_v1.rs'
+      - 'src-tauri/src/core/node_control_v1.rs'
+      - 'src-tauri/src/core/node_control_client_v1.rs'
+      - 'src-tauri/src/core/attempt_cancellation_v1.rs'
       - 'src-tauri/src/core/idle_provisioning_v1.rs'
       - 'src-tauri/src/core/mod.rs'
       - 'src-tauri/Cargo.toml'
@@ -42,6 +45,9 @@ jobs:
           cargo test --locked --no-default-features --features dev-tools --lib runtime:: -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib node_control_wire_v1 -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib idle_provisioning_v1 -- --nocapture
+          cargo test --locked --no-default-features --features dev-tools --lib node_control_client_v1 -- --nocapture
+          cargo test --locked --no-default-features --features dev-tools --lib attempt_cancellation_v1 -- --nocapture
+          cargo test --locked --no-default-features --features dev-tools --lib node_control_v1 -- --nocapture
       - name: Upload Linux-only development probe
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4

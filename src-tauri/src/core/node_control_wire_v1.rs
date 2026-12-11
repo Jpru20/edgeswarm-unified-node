@@ -137,6 +137,7 @@ pub struct ControlWire{
     pub mode:String,
     pub operation:String,
     pub command_id:Option<String>,
+    pub maintenance_granted:bool,
     pub request_nonce:String,
     pub issued_at_ms:u64,
     pub expires_at_ms:u64,
@@ -159,13 +160,14 @@ impl ControlWire{
     pub fn message(&self)->Result<String,String>{
         self.snapshot()?;
         if self.version!="node-control-snapshot-v1"||!hex(&self.request_nonce,32)||
+            (self.maintenance_granted && (!matches!(self.mode.as_str(),"draining"|"suspended")||self.operation=="none"))||
             self.issued_at_ms==0||self.expires_at_ms>MAX_INT||
             self.expires_at_ms.checked_sub(self.issued_at_ms).map_or(true,|ttl|ttl==0||ttl>MAX_TTL){
             return Err("control_snapshot_wire_invalid".into());
         }
-        Ok(format!("swarm-node-control-snapshot-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        Ok(format!("swarm-node-control-snapshot-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             self.version,self.hardware_id,self.revision,self.lease_epoch,self.mode,self.operation,
-            self.command_id.as_deref().unwrap_or("-"),self.request_nonce,self.issued_at_ms,self.expires_at_ms))
+            self.command_id.as_deref().unwrap_or("-"),self.maintenance_granted,self.request_nonce,self.issued_at_ms,self.expires_at_ms))
     }
 }
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
@@ -231,7 +233,7 @@ mod tests{
     fn control(mode:&str,rev:u64,epoch:u64)->SignedControl{
         let w=ControlWire{version:"node-control-snapshot-v1".into(),hardware_id:"a".repeat(64),
             revision:rev,lease_epoch:epoch,mode:mode.into(),operation:"none".into(),
-            command_id:Some(format!("{rev:032x}")),request_nonce:"b".repeat(32),
+            command_id:Some(format!("{rev:032x}")),maintenance_granted:false,request_nonce:"b".repeat(32),
             issued_at_ms:100_000,expires_at_ms:130_000};
         let sig=sign_eip191_message_v1(&w.message().unwrap(),KEY).unwrap();
         SignedControl{snapshot:w,signature:sig}

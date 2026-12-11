@@ -102,6 +102,7 @@ pub enum Plan {
     BeginMaintenance(Operation),
     ReconcileMaintenance,
     AwaitVerifiedResume,
+    AwaitMaintenanceGrant,
     HoldInvalidState,
 }
 
@@ -115,6 +116,8 @@ pub struct Inputs<'a> {
     pub local_intent: LocalIntent,
     pub verified_snapshot: Option<&'a Snapshot>,
     pub control_fresh: bool,
+    // Fresh signed backend grant after authoritative idle checks.
+    pub maintenance_granted: bool,
     pub worker: Worker,
     pub active_attempts: u32,
     pub journal: Option<&'a Journal>,
@@ -169,6 +172,8 @@ pub fn decide(i: Inputs<'_>) -> Plan {
             if s.operation == Operation::None { return stop; }
             if i.journal.map_or(false, |j| j.revision == s.revision) {
                 Plan::AwaitVerifiedResume
+            } else if !i.maintenance_granted {
+                Plan::AwaitMaintenanceGrant
             } else {
                 Plan::BeginMaintenance(s.operation)
             }
@@ -189,7 +194,7 @@ mod tests {
     }
     fn input(s: &Snapshot) -> Inputs<'_> {
         Inputs { hardware_id: HW, local_intent: LocalIntent::Running,
-            verified_snapshot: Some(s), control_fresh: true, worker: Worker::ApprovedReady,
+            verified_snapshot: Some(s), control_fresh: true, maintenance_granted: true, worker: Worker::ApprovedReady,
             active_attempts: 0, journal: None }
     }
     fn journal(s: &Snapshot, phase: Phase) -> Journal {
@@ -254,6 +259,8 @@ mod tests {
         assert_eq!(decide(i),Plan::DrainExisting);
         let mut i=input(&s); i.control_fresh=false;
         assert_eq!(decide(i),Plan::StopOwnedWorker);
+        let mut i=input(&s); i.maintenance_granted=false;
+        assert_eq!(decide(i),Plan::AwaitMaintenanceGrant);
         assert_eq!(decide(input(&s)),Plan::BeginMaintenance(Operation::RefreshModels));
     }
     #[test]

@@ -213,3 +213,8 @@ pub mod node_control_v1;
 pub mod node_control_wire_v1;
 #[cfg(any(test, feature = "dev-tools"))]
 pub mod idle_provisioning_v1;
+
+#[cfg(any(test, feature = "dev-tools"))]
+pub mod node_control_client_v1;
+#[cfg(any(test, feature = "dev-tools"))]
+pub mod attempt_cancellation_v1;
