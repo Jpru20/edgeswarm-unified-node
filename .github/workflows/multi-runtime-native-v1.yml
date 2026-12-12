@@ -18,6 +18,7 @@ on:
       - 'src-tauri/src/core/controlled_runtime_http_v1.rs'
       - 'src-tauri/src/core/cancel_directive_v1.rs'
       - 'src-tauri/src/core/controlled_result_outbox_v1.rs'
+      - 'src-tauri/src/core/controlled_crash_probe_v1.rs'
       - 'src-tauri/Cargo.lock'
       - 'src-tauri/src/core/task_client.rs'
       - 'src-tauri/src/core/production_inference.rs'
@@ -52,6 +53,9 @@ jobs:
       - name: Exercise actual managed child, HTTP, streaming and restart
         working-directory: src-tauri
         run: cargo run --locked --no-default-features --features dev-tools --bin swarm-runtime-probe -- --selftest
+      - name: Exercise actual killed worker and exact result recovery
+        working-directory: src-tauri
+        run: cargo run --locked --no-default-features --features dev-tools --bin swarm-runtime-probe -- --a5-crash-selftest
       - name: Test runtime and context modules
         working-directory: src-tauri
         shell: bash

@@ -209,6 +209,9 @@ fn run()->Result<(),String>{
     let a:Vec<String>=env::args().skip(1).collect();
     match a.as_slice(){
         [s] if s=="--selftest"=>selftest(),
+        [s] if s=="--a5-crash-selftest"=>edgeswarm_unified_node_lib::core::controlled_crash_probe_v1::selftest(),
+        [s,mode,root,port] if s=="--a5-crash-child"=>edgeswarm_unified_node_lib::core::controlled_crash_probe_v1::child(
+            mode,std::path::Path::new(root),port.parse().map_err(|_|"invalid_fixture_port")?),
         [s,p] if s=="--mock-child"=>mock(p.parse().map_err(|_|"invalid_mock_port")?,false),
         [s,p,w] if s=="--mock-child"&&w=="--wrong-alias"=>mock(p.parse().map_err(|_|"invalid_mock_port")?,true),
         [s,engine,sha] if s=="--lab"=>real(engine,sha),
