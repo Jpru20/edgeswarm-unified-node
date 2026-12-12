@@ -36,6 +36,7 @@ pub mod production_heartbeat;
 pub mod production_heartbeat_client;
 pub mod production_inference;
 pub(crate) mod controlled_runtime_http_v1;
+pub(crate) mod cancel_directive_v1;
 pub(crate) mod controlled_result_outbox_v1;
 pub mod swarm_selected_context_v1;
 pub mod swarm_compact_transport_v1;

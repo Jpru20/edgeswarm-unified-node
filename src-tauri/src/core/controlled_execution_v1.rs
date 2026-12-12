@@ -7,6 +7,9 @@ use serde_json::{json,Value};
 use std::{fs::{self,OpenOptions,File},io::Write,path::Path,sync::{atomic::{AtomicBool,AtomicU64,Ordering},mpsc},thread,time::{Duration,Instant}};
 
 pub fn enabled()->bool{false} // Explicit release lock, not an env switch.
+// Independent control trust anchor is a release input, not the model
+// registry key, an environment override or a task-provided value.
+pub(crate) fn approved_control_signer()->Option<&'static str>{None}
 
 fn profile(a:&BoundAssignment)->Result<(),String>{
     let t=a.task();
@@ -112,6 +115,30 @@ fn enqueue_chunks(tx:&mpsc::SyncSender<Frame>,text:&str,fence:&AtomicBool){
     }
 }
 
+fn observe_cancel(a:&BoundAssignment,transport:&AttemptTransport,auth:&LocalAuth,key:&str,id:&str,
+    fence:&AtomicBool,cancel:&std::sync::Mutex<Option<String>>)->Result<(),String>{
+    use super::cancel_directive_v1::Action;
+    match transport.poll_cancel(a.binding(),id,key,&auth.access_token)?{
+        None|Some(Action::Continue)=>Ok(()),
+        Some(Action::Cancel(request_id))=>{
+            *cancel.lock().map_err(|_|"controlled_cancel_state_poisoned")?=Some(request_id);
+            fence.store(true,Ordering::Release);
+            Err("controlled_cancel_requested".into())
+        }
+        Some(Action::Fenced)=>{
+            fence.store(true,Ordering::Release);Err("controlled_execution_fenced".into())
+        }
+    }
+}
+fn acknowledge_cancel(a:&BoundAssignment,transport:&AttemptTransport,auth:&mut LocalAuth,key:&str,id:&str,
+    request_id:String,refresh:&dyn Fn(&LocalAuth)->Result<LocalAuth,String>)->Result<(),String>{
+    // Exact lease/request acknowledgement is allowed after the local
+    // request has been closed. It explicitly reports unsupported physical
+    // abort, not GPU quiescence. It cannot authorize money movement.
+    let p=a.prepare(id,1,EventPayload::CancelDirectiveAck{request_id},key)?;
+    let allowed=AtomicBool::new(false);
+    p.admitted_cancel_directive_ack(&send_exact(transport,&p,auth,refresh,&allowed,&allowed)?)
+}
 pub(crate) fn run<F,R>(task:TaskEnvelope,hardware:&str,key:&str,mut auth:LocalAuth,
     transport:&AttemptTransport,root:&Path,stop:&AtomicBool,interval:Duration,refresh:R,execute:F)->Result<(),String>
 where F:FnOnce(&mut dyn FnMut(&str),&AtomicBool)->Result<Value,String>,
@@ -123,10 +150,17 @@ where F:FnOnce(&mut dyn FnMut(&str),&AtomicBool)->Result<Value,String>,
     }
     let id=reserve_execution(root,&a)?;
     let fence=AtomicBool::new(false);
+    let cancel=std::sync::Mutex::new(None::<String>);
     let chars=AtomicU64::new(0);
     let started=Instant::now();
     // Inference MUST NOT begin until exact start is confirmed.
     progress(&a,transport,&mut auth,&refresh,key,&id,1,0,started,stop,&fence)?;
+    if let Err(e)=observe_cancel(&a,transport,&auth,key,&id,&fence,&cancel){
+        if let Some(request)=cancel.lock().map_err(|_|"controlled_cancel_state_poisoned")?.take(){
+            acknowledge_cancel(&a,transport,&mut auth,key,&id,request,&refresh)?;
+        }
+        return Err(e);
+    }
     let realtime=a.task().streaming_contract.as_ref().and_then(|c|c.effective_mode.as_deref())==Some("realtime");
     if realtime{
         stream(&a,transport,&mut auth,&refresh,key,&id,1,"generation.started",
@@ -148,7 +182,7 @@ where F:FnOnce(&mut dyn FnMut(&str),&AtomicBool)->Result<Value,String>,
             }
         });
         let mut event_auth=auth.clone();
-        let event_fence=&fence;let event_chars=&chars;let a_ref=&a;let id_ref=&id;let refresh_ref=&refresh;
+        let event_fence=&fence;let event_chars=&chars;let a_ref=&a;let id_ref=&id;let refresh_ref=&refresh;let cancel_ref=&cancel;
         let worker=scope.spawn(move||->Result<(),String>{
             let mut progress_seq=1u64;let mut stream_seq=1u64;let mut last=Instant::now();
             let event_result=(||{
@@ -157,6 +191,7 @@ where F:FnOnce(&mut dyn FnMut(&str),&AtomicBool)->Result<Value,String>,
                         return Err("controlled_execution_fenced".into());
                     }
                     if last.elapsed()>=interval{
+                        observe_cancel(a_ref,transport,&event_auth,key,id_ref,event_fence,cancel_ref)?;
                         progress_seq+=1;
                         progress(a_ref,transport,&mut event_auth,refresh_ref,key,id_ref,progress_seq,
                             event_chars.load(Ordering::Acquire),started,stop,event_fence)?;
@@ -172,6 +207,7 @@ where F:FnOnce(&mut dyn FnMut(&str),&AtomicBool)->Result<Value,String>,
                             }
                         }
                         Ok(Frame::Finish(success))=>{
+                            observe_cancel(a_ref,transport,&event_auth,key,id_ref,event_fence,cancel_ref)?;
                             progress_seq+=1;
                             progress(a_ref,transport,&mut event_auth,refresh_ref,key,id_ref,progress_seq,
                                 event_chars.load(Ordering::Acquire),started,stop,event_fence)?;
@@ -218,7 +254,14 @@ where F:FnOnce(&mut dyn FnMut(&str),&AtomicBool)->Result<Value,String>,
         event_result?;
         if fence.load(Ordering::Acquire)||stop.load(Ordering::Acquire){return Err("controlled_execution_fenced".into());}
         result
-    })?;
+    });
+    if let Some(request)=cancel.lock().map_err(|_|"controlled_cancel_state_poisoned")?.take(){
+        // The request and event worker have returned; this still does not
+        // certify GPU physical stop. No result or encrypted outbox is made.
+        acknowledge_cancel(&a,transport,&mut auth,key,&id,request,&refresh)?;
+        return Err("controlled_cancel_requested".into());
+    }
+    let output=output?;
     if output.pointer("/payload/status").and_then(Value::as_str)!=Some("success"){
         return Err("controlled_runtime_failure_requires_recovery".into());
     }
@@ -245,6 +288,8 @@ mod tests{
         path::PathBuf,sync::{Arc,Mutex},thread::JoinHandle};
     const KEY:&str="0000000000000000000000000000000000000000000000000000000000000001";
     const WALLET:&str="0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
+    const SERVER_KEY:&str="0000000000000000000000000000000000000000000000000000000000000002";
+    const SERVER_WALLET:&str="0x2b5ad5c4795c026514f8317c7a215e218dccd6cf";
     const EMAIL:&str="fixture@example.invalid";
     const LEASE:&str="01234567-89ab-4cde-8fab-0123456789ab";
     fn hw()->String{"a".repeat(64)}
@@ -279,16 +324,33 @@ mod tests{
     impl Server{
         fn finish(self)->Vec<(String,Vec<u8>)>{self.done.store(true,Ordering::Release);self.join.join().unwrap();self.seen.lock().unwrap().clone()}
     }
-    fn backend(mode:&'static str)->Server{
+    fn backend(mode:&'static str)->Server{backend_with_ready(mode,None)}
+    fn backend_with_ready(mode:&'static str,runtime_ready:Option<Arc<AtomicBool>>)->Server{
         let l=TcpListener::bind(("127.0.0.1",0)).unwrap();l.set_nonblocking(true).unwrap();let port=l.local_addr().unwrap().port();
         let done=Arc::new(AtomicBool::new(false));let done2=done.clone();
         let seen=Arc::new(Mutex::new(Vec::new()));let seen2=seen.clone();
         let join=thread::spawn(move||{
             let deadline=Instant::now()+Duration::from_secs(20);let mut lost_start=None::<Vec<u8>>;let mut lost_result=None::<Vec<u8>>;
+            let mut polls=0u32;
             while !done2.load(Ordering::Acquire)&&Instant::now()<deadline{
                 let (mut socket,_)=match l.accept(){Ok(x)=>x,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{thread::sleep(Duration::from_millis(2));continue;},Err(e)=>panic!("{e}")};
                 let (path,raw)=read_http(&mut socket);
                 let wire:Value=serde_json::from_slice(&raw).unwrap();
+                if path=="/v1/node/control/cancel-poll"{
+                    use super::super::cancel_directive_v1::{CancelPoll,CancelDirective,SignedCancelDirective,now_ms};
+                    use super::super::result_signing::{recover_eip191_signer_v1,sign_eip191_message_v1};
+                    let p:CancelPoll=serde_json::from_value(wire["poll"].clone()).unwrap();
+                    assert_eq!(recover_eip191_signer_v1(&p.message().unwrap(),wire["signature"].as_str().unwrap()).unwrap(),WALLET);
+                    polls+=1;
+                    let now=now_ms().unwrap();
+                    let cancel=mode=="signed-cancel"&&polls>=2&&runtime_ready.as_ref().is_some_and(|r|r.load(Ordering::Acquire));
+                    let d=CancelDirective{version:"node-control-cancel-directive-v1".into(),binding:p.binding,
+                        execution_id:p.execution_id,request_nonce:p.nonce,issued_at_ms:now,expires_at_ms:now+10_000,
+                        action:if cancel{"cancel"}else{"continue"}.into(),request_id:if cancel{Some("c".repeat(32))}else{None}};
+                    let sig=sign_eip191_message_v1(&d.message().unwrap(),SERVER_KEY).unwrap();
+                    reply(&mut socket,200,"application/json",&serde_json::to_vec(&SignedCancelDirective{directive:d,signature:sig}).unwrap());
+                    continue;
+                }
                 let event:AttemptEvent=serde_json::from_value(wire["event"].clone()).unwrap();
                 let payload=STANDARD.decode(wire["payloadBase64"].as_str().unwrap()).unwrap();
                 event.verify(&payload,wire["signature"].as_str().unwrap(),WALLET).unwrap();
@@ -440,6 +502,47 @@ mod tests{
             fs::remove_dir_all(root).unwrap();
         }
         println!("NATIVE_TAMPER_AND_TERMINAL_DENIAL_OUTBOX_HOLD=PASS");
+    }
+    #[test]fn signed_cancel_closes_exact_stalled_runtime_and_acks_without_physical_claim(){
+        let dir=root();let t=task(false,LEASE);let ready=Arc::new(AtomicBool::new(false));
+        let server=backend_with_ready("signed-cancel",Some(ready.clone()));
+        let transport=AttemptTransport::loopback_fixture(server.port).unwrap().with_cancel_signer(SERVER_WALLET).unwrap();
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let base=format!("http://{}",listener.local_addr().unwrap());
+        let rt=thread::spawn(move||loop{
+            let (mut socket,_)=listener.accept().unwrap();
+            let (path,_)=read_http(&mut socket);
+            if path=="/props"{reply(&mut socket,200,"application/json",br#"{}"#);continue;}
+            assert_eq!(path,"/v1/chat/completions");
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n").unwrap();
+            ready.store(true,Ordering::Release);
+            let mut b=[0;1];
+            match socket.read(&mut b){
+                Ok(0)=>{},
+                Err(e) if matches!(e.kind(),std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::ConnectionAborted|std::io::ErrorKind::BrokenPipe)=>{},
+                x=>panic!("exact runtime connection remained open: {x:?}")
+            }
+            break;
+        });
+        let llama=ProductionLlamaClient::new(base).unwrap();
+        let stop=AtomicBool::new(false);
+        let err=run(t.clone(),&hw(),KEY,auth(),&transport,&dir,&stop,Duration::from_millis(300),
+            |_|Err("unexpected_refresh".into()),|callback,fence|{
+                let r=llama.execute_customer_controlled_v1(&t.prompt,&t.prompt,Some(128),Some(5000),callback,fence)?;
+                Ok(signed(&t,&r.ai_output))
+            }).unwrap_err();
+        assert_eq!(err,"controlled_cancel_requested");
+        rt.join().unwrap();
+        let seen=server.finish();
+        assert!(!seen.iter().any(|(k,_)|k=="result.submit"));
+        let acks:Vec<_>=seen.iter().filter(|(k,_)|k=="cancel.ack").collect();
+        assert_eq!(acks.len(),1);
+        let raw:Value=serde_json::from_slice(&acks[0].1).unwrap();
+        let p:Value=serde_json::from_slice(&STANDARD.decode(raw["payloadBase64"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(p,json!({"outcome":"unsupported","requestId":"c".repeat(32)}));
+        assert!(fs::read_dir(&dir).unwrap().all(|e|!e.unwrap().file_name().to_string_lossy().starts_with("outbox-")));
+        fs::remove_dir_all(dir).unwrap();
+        println!("NATIVE_SIGNED_CANCEL_INTERRUPT_NO_FALSE_PHYSICAL_ACK=PASS");
     }
     #[test]fn bad_ack_and_local_stop_never_execute_or_submit(){
         let dir=root();let stop=AtomicBool::new(false);let server=backend("bad-start");let transport=AttemptTransport::loopback_fixture(server.port).unwrap();

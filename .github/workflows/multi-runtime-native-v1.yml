@@ -16,6 +16,7 @@ on:
       - 'src-tauri/src/core/controlled_attempt_transport_v1.rs'
       - 'src-tauri/src/core/controlled_execution_v1.rs'
       - 'src-tauri/src/core/controlled_runtime_http_v1.rs'
+      - 'src-tauri/src/core/cancel_directive_v1.rs'
       - 'src-tauri/src/core/controlled_result_outbox_v1.rs'
       - 'src-tauri/Cargo.lock'
       - 'src-tauri/src/core/task_client.rs'
@@ -64,6 +65,7 @@ jobs:
           cargo test --locked --no-default-features --features dev-tools --lib controlled_attempt_transport_v1 -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib controlled_execution_v1 -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib controlled_runtime_http_v1 -- --nocapture
+          cargo test --locked --no-default-features --features dev-tools --lib cancel_directive_v1 -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib node_service -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib task_client -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib dynamic_funding_v176 -- --nocapture

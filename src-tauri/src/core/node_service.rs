@@ -1308,7 +1308,12 @@ fn run_claimed_task_worker_v1(
         if origin!="https://api.edgeswarm.io"{
             return Err("controlled_event_origin_not_approved".into());
         }
-        let transport=AttemptTransport::approved_https("https://api.edgeswarm.io/","api.edgeswarm.io")?;
+        // Release must explicitly provision the independently approved
+        // existing control signer. Never trust a task-supplied key.
+        let signer=controlled_execution_v1::approved_control_signer()
+            .ok_or("controlled_cancel_signer_not_configured")?;
+        let transport=AttemptTransport::approved_https("https://api.edgeswarm.io/","api.edgeswarm.io")?
+            .with_cancel_signer(signer)?;
         let root=crate::adapters::app_data_dir().join("controlled-attempt-journal-v1");
         let task_auth=auth.clone();
         controlled_execution_v1::run(task.clone(),&hardware,private_key.as_str(),auth,&transport,

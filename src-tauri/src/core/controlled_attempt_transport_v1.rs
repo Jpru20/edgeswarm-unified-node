@@ -132,6 +132,7 @@ pub enum EventPayload{
     FundedProgress{output_chars:u64,output_billing_chars:u64,elapsed_ms:u64},
     SearchClaim{query_sha256:String},
     CancelAck{stopped:bool},
+    CancelDirectiveAck{request_id:String},
     StreamFrame{event:String,payload:Value},
 }
 impl EventPayload{
@@ -151,6 +152,8 @@ impl EventPayload{
                 query_sha256.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))=>
                 Ok(("search.claim",json!({"querySha256":query_sha256}))),
             Self::CancelAck{stopped}=>Ok(("cancel.ack",json!({"outcome":if stopped{"stopped"}else{"unsupported"}}))),
+            Self::CancelDirectiveAck{request_id} if seq==1&&request_id.len()==32&&request_id.bytes().all(|b|b.is_ascii_digit()||b"abcdef".contains(&b))=>
+                Ok(("cancel.ack",json!({"outcome":"unsupported","requestId":request_id}))),
             Self::StreamFrame{event,payload} if payload.is_object()&&
                 matches!(event.as_str(),"generation.started"|"chunk"|"generation.completed"|"generation.error")&&
                 ((seq==1)==(event=="generation.started"))=>
@@ -244,6 +247,13 @@ impl PreparedEvent{
 
     // Generation is permitted only after a response to this exact request.
     // Funded grants retain their separate existing receipt validation.
+    pub(crate) fn admitted_cancel_directive_ack(&self,reply:&EventReply)->Result<(),String>{
+        self.exact_output_ack(reply)?;
+        if self.event.event!="cancel.ack"||reply.body["duplicate"].as_bool().is_none(){
+            return Err("controlled_cancel_ack_invalid".into());
+        }
+        Ok(())
+    }
     pub fn admitted_progress(&self,reply:&EventReply)->Result<(),String>{
         self.exact_output_ack(reply)?;
         if !matches!(self.event.event.as_str(),"generation.started"|"generation.progress")||
@@ -302,13 +312,13 @@ impl Drop for PreparedEvent{
 }
 #[derive(Debug)]
 pub struct EventReply{pub status:u16,pub body:Value}
-pub struct AttemptTransport{http:Client,url:Url}
+pub struct AttemptTransport{http:Client,url:Url,cancel_signer:Option<String>}
 impl AttemptTransport{
     fn new(url:Url)->Result<Self,String>{
         let http=Client::builder().no_proxy().redirect(Policy::none())
             .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(15))
             .build().map_err(|_|"controlled_event_client_failed")?;
-        Ok(Self{http,url})
+        Ok(Self{http,url,cancel_signer:None})
     }
     pub fn approved_https(origin:&str,approved_host:&str)->Result<Self,String>{
         let u=Url::parse(origin).map_err(|_|"controlled_event_origin_invalid")?;
@@ -321,6 +331,27 @@ impl AttemptTransport{
     pub fn loopback_fixture(port:u16)->Result<Self,String>{
         if port==0||port==18081{return Err("controlled_event_fixture_port_invalid".into());}
         Self::new(Url::parse(&format!("http://127.0.0.1:{port}/v1/node/control/attempt-event")).map_err(|_|"controlled_event_origin_invalid")?)
+    }
+    pub(crate) fn with_cancel_signer(mut self,signer:&str)->Result<Self,String>{
+        if !super::cancel_directive_v1::wallet(signer){return Err("cancel_directive_signer_invalid".into());}
+        self.cancel_signer=Some(signer.into());Ok(self)
+    }
+    pub(crate) fn poll_cancel(&self,binding:&AttemptBinding,execution_id:&str,key:&str,bearer:&str)
+        ->Result<Option<super::cancel_directive_v1::Action>,String>{
+        use super::cancel_directive_v1::{CancelPoll,SignedCancelDirective,now_ms};
+        let Some(signer)=self.cancel_signer.as_deref() else{return Ok(None);};
+        if bearer.is_empty(){return Err("cancel_poll_auth_missing".into());}
+        let poll=CancelPoll::new(binding,execution_id)?;
+        let signature=poll.sign(key)?;
+        let mut url=self.url.clone();url.set_path("/v1/node/control/cancel-poll");
+        let response=self.http.post(url).bearer_auth(bearer).timeout(Duration::from_secs(3))
+            .json(&json!({"poll":poll,"signature":signature})).send().map_err(|_|"cancel_poll_unavailable")?;
+        if response.status().as_u16()!=200{return Err("cancel_poll_denied".into());}
+        let mut data=Vec::new();
+        response.take((MAX_RESPONSE+1) as u64).read_to_end(&mut data).map_err(|_|"cancel_poll_read_failed")?;
+        if data.len()>MAX_RESPONSE{return Err("cancel_poll_response_too_large".into());}
+        let directive:SignedCancelDirective=serde_json::from_slice(&data).map_err(|_|"cancel_directive_invalid")?;
+        directive.verify(&poll,now_ms()?,signer).map(Some)
     }
     // A transport failure may be an ambiguous commit. Do not automatically
     // retry, fallback to legacy submission, or mark cancellation complete.
