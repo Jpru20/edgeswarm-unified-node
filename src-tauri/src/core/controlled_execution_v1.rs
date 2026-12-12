@@ -239,6 +239,9 @@ mod tests{
     fn auth()->LocalAuth{LocalAuth{provider_email:EMAIL.into(),access_token:"fixture".into()}}
     fn root()->PathBuf{std::env::temp_dir().join(format!("swarm-bound-worker-{}",uuid::Uuid::new_v4()))}
     fn read_http(socket:&mut TcpStream)->(String,Vec<u8>){
+        // Windows accepted sockets may inherit the listener's nonblocking
+        // mode. The fixture uses blocking BufRead with an explicit timeout.
+        socket.set_nonblocking(false).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut r=BufReader::new(socket);let mut line=String::new();r.read_line(&mut line).unwrap();
         let path=line.split_whitespace().nth(1).unwrap().to_string();let mut size=0usize;
