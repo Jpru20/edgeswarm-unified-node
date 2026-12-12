@@ -93,7 +93,7 @@ fn write_new(path:&Path,bytes:&[u8])->Result<(),String>{
     let mut options=OpenOptions::new();options.create_new(true).write(true);
     #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
     let mut file=options.open(path).map_err(|_|"controlled_outbox_create_failed")?;
-    file.write_all(bytes).and_then(|_|file.sync_all()).map_err(|_|"controlled_outbox_write_failed")
+    file.write_all(bytes).and_then(|_|file.sync_all()).map_err(|_|"controlled_outbox_write_failed".to_string())
 }
 fn sync_dir(_path:&Path)->Result<(),String>{
     #[cfg(unix)] File::open(_path).and_then(|f|f.sync_all()).map_err(|_|"controlled_outbox_sync_failed")?;
