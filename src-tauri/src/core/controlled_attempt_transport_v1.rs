@@ -159,8 +159,8 @@ impl EventPayload{
         }
     }
 }
-#[derive(Serialize)]
-#[serde(rename_all="camelCase")]
+#[derive(Serialize,serde::Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
 struct SignedEvent{
     event:AttemptEvent,
     signature:String,
@@ -169,6 +169,64 @@ struct SignedEvent{
 pub struct PreparedEvent{body:Vec<u8>,event:AttemptEvent}
 impl PreparedEvent{
     pub fn exact_body(&self)->&[u8]{&self.body}
+
+    pub(crate) fn identity(&self)->&AttemptEvent{&self.event}
+
+    // A restart may replay a persisted result, never regenerate it or
+    // reconstruct its signature against the current assignment.
+    pub(crate) fn recover_exact_result(body:Vec<u8>,binding:&AttemptBinding,execution_id:&str,
+        wallet:&str,email:&str)->Result<Self,String>{
+        let body=zeroize::Zeroizing::new(body);
+        if body.len()>MAX_RESULT_PAYLOAD.div_ceil(3)*4+65536{
+            return Err("controlled_recovered_wire_too_large".into());
+        }
+        let wire:SignedEvent=serde_json::from_slice(&body).map_err(|_|"controlled_recovered_wire_invalid")?;
+        if wire.event.binding!=*binding||wire.event.execution_id!=execution_id
+            ||wire.event.event!="result.submit"||wire.event.sequence!=1{
+            return Err("controlled_recovered_identity_mismatch".into());
+        }
+        let payload=zeroize::Zeroizing::new(STANDARD.decode(&wire.payload_base64)
+            .map_err(|_|"controlled_recovered_payload_invalid")?);
+        if payload.len()>MAX_RESULT_PAYLOAD||STANDARD.encode(&*payload)!=wire.payload_base64{
+            return Err("controlled_recovered_payload_invalid".into());
+        }
+        wire.event.verify(&payload,&wire.signature,wallet)?;
+        let v:Value=serde_json::from_slice(&payload).map_err(|_|"controlled_recovered_payload_invalid")?;
+        let root=v.as_object().ok_or("controlled_recovered_payload_invalid")?;
+        if root.len()!=2||!root.contains_key("fileHash")||!root.contains_key("payload"){
+            return Err("controlled_recovered_payload_invalid".into());
+        }
+        let p=&v["payload"];
+        let task_id=match &p["taskId"]{
+            Value::String(s)=>s.clone(),
+            Value::Number(n)=>n.as_u64().filter(|x|*x>0&&*x<=MAX_SAFE_INT)
+                .map(|x|x.to_string()).ok_or("controlled_result_id_precision")?,
+            _=>return Err("controlled_result_task_id_invalid".into())
+        };
+        binding.for_task(&task_id,p["hardwareId"].as_str().unwrap_or(""),
+            p["modelIdUsed"].as_str().unwrap_or(""))?;
+        let output=p["aiOutput"].as_str().filter(|s|!s.trim().is_empty())
+            .ok_or("controlled_recovered_output_invalid")?;
+        let hash=digest(output.as_bytes());
+        if p["status"].as_str()!=Some("success")||!p["attemptId"].is_null()
+            ||!p["requiredModel"].as_str().is_some_and(|s|s.starts_with("Neural-Inference-"))
+            ||!p["providerEmail"].as_str().is_some_and(|s|s.trim().eq_ignore_ascii_case(email))
+            ||!p["worker"].as_str().is_some_and(|s|s.eq_ignore_ascii_case(wallet))
+            ||v["fileHash"].as_str()!=Some(hash.as_str()){
+            return Err("controlled_recovered_result_mismatch".into());
+        }
+        let score=p["score"].as_u64().filter(|x|*x<=100).ok_or("controlled_recovered_score_invalid")?;
+        let sig=p["signature"].as_str().ok_or("controlled_recovered_signature_missing")?;
+        if sig.len()!=132||!sig.starts_with("0x")||!sig[2..].bytes().all(|b|b.is_ascii_hexdigit()){
+            return Err("controlled_recovered_signature_invalid".into());
+        }
+        let message=super::result_signing::result_message(&task_id,score as u16,&hash,&binding.hardware_id);
+        if !super::result_signing::recover_eip191_signer_v1(&message,sig)?.eq_ignore_ascii_case(wallet){
+            return Err("controlled_recovered_signature_mismatch".into());
+        }
+        Ok(Self{body:body.to_vec(),event:wire.event})
+    }
+
 
     fn exact_output_ack(&self,reply:&EventReply)->Result<(),String>{
         let v=&reply.body;
@@ -238,6 +296,9 @@ impl PreparedEvent{
         Ok(json!({"ok":true,"event":self.event.event,"sequence":self.event.sequence,
             "executionId":self.event.execution_id,"dynamicFundingV176":f}))
     }
+}
+impl Drop for PreparedEvent{
+    fn drop(&mut self){use zeroize::Zeroize;self.body.zeroize();}
 }
 #[derive(Debug)]
 pub struct EventReply{pub status:u16,pub body:Value}

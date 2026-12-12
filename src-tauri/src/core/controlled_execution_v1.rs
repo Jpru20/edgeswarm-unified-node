@@ -134,6 +134,19 @@ where F:FnOnce(&mut dyn FnMut(&str),&AtomicBool)->Result<Value,String>,
     }
     let (tx,rx)=mpsc::sync_channel::<Frame>(32);
     let output=thread::scope(|scope|{
+        // Local STOP must fence the runtime even when the event sender is
+        // blocked in network I/O and no output is yet readable.
+        let (watch_done,watch_wait)=mpsc::channel::<()>();
+        let stop_fence=&fence;
+        scope.spawn(move||loop{
+            if stop.load(Ordering::Acquire){
+                stop_fence.store(true,Ordering::Release);return;
+            }
+            match watch_wait.recv_timeout(Duration::from_millis(25)){
+                Ok(())|Err(mpsc::RecvTimeoutError::Disconnected)=>return,
+                Err(mpsc::RecvTimeoutError::Timeout)=>{}
+            }
+        });
         let mut event_auth=auth.clone();
         let event_fence=&fence;let event_chars=&chars;let a_ref=&a;let id_ref=&id;let refresh_ref=&refresh;
         let worker=scope.spawn(move||->Result<(),String>{
@@ -200,7 +213,9 @@ where F:FnOnce(&mut dyn FnMut(&str),&AtomicBool)->Result<Value,String>,
             &&v.pointer("/payload/finish_reason").and_then(Value::as_str)==Some("stop"));
         if !fence.load(Ordering::Acquire){let _=tx.send(Frame::Finish(success));}
         drop(tx);
-        worker.join().map_err(|_|"controlled_event_worker_panicked")??;
+        let event_result=worker.join().map_err(|_|"controlled_event_worker_panicked")?;
+        let _=watch_done.send(());
+        event_result?;
         if fence.load(Ordering::Acquire)||stop.load(Ordering::Acquire){return Err("controlled_execution_fenced".into());}
         result
     })?;
@@ -209,9 +224,14 @@ where F:FnOnce(&mut dyn FnMut(&str),&AtomicBool)->Result<Value,String>,
     }
     // Preserve all existing signature and telemetry fields. No second
     // inference, no transformed payload on retry, no completion assertion.
-    let original=serde_json::to_vec(&output).map_err(|_|"controlled_result_encode_failed")?;
+    let original=zeroize::Zeroizing::new(serde_json::to_vec(&output).map_err(|_|"controlled_result_encode_failed")?);
     let prepared=a.prepare_result(&id,1,&original,key)?;
+    if stop.load(Ordering::Acquire)||fence.load(Ordering::Acquire){return Err("controlled_execution_fenced".into());}
+    // Fsync authenticated ciphertext before attempting the first send. A
+    // lost result response or process restart replays only these same bytes.
+    let pending=super::controlled_result_outbox_v1::stage(root,hardware,key,&auth,&prepared)?;
     prepared.received_for_verification(&send_exact(transport,&prepared,&mut auth,&refresh,stop,&fence)?)?;
+    super::controlled_result_outbox_v1::acknowledged(&pending)?;
     Ok(())
 }
 
@@ -294,6 +314,10 @@ mod tests{
                     let p:Value=serde_json::from_slice(&payload).unwrap();
                     assert_eq!(p["payload"]["status"],"success");assert_eq!(p["payload"]["requiredModel"],"Neural-Inference-3B");
                     assert_eq!(p["payload"]["finish_reason"],"stop");
+                    if mode=="drop-results"{continue;}
+                    if mode=="deny-result"{
+                        reply(&mut socket,409,"application/json",br#"{"ok":false,"reason":"node_control_attempt_fenced"}"#);continue;
+                    }
                     if mode=="lost"{
                         if let Some(prior)=&lost_result{assert_eq!(prior,&raw);response["duplicate"]=json!(true);}
                         else{lost_result=Some(raw);continue;}
@@ -350,6 +374,72 @@ mod tests{
         assert!(!marker.contains("Backups")&&!marker.contains("fixture@example")&&!marker.contains(KEY));
         fs::remove_dir_all(dir).unwrap();
         println!("NATIVE_ACTUAL_RUNTIME_EXACT_START_RESULT_RETRY_AND_LEASE_RESTART_FENCE=PASS");
+    }
+    fn pending_result(root:&Path)->PathBuf{
+        let dir=fs::read_dir(root).unwrap().filter_map(Result::ok)
+            .find(|e|e.file_name().to_string_lossy().starts_with("outbox-")).unwrap().path();
+        fs::read_dir(dir).unwrap().filter_map(Result::ok)
+            .find(|e|e.path().extension().and_then(|x|x.to_str())==Some("result")).unwrap().path()
+    }
+    fn create_pending(root:&Path,lease:&str)->Vec<u8>{
+        let t=task(false,lease);let server=backend("drop-results");
+        let transport=AttemptTransport::loopback_fixture(server.port).unwrap();
+        let stop=AtomicBool::new(false);
+        let err=run(t.clone(),&hw(),KEY,auth(),&transport,root,&stop,Duration::from_secs(5),
+            |_|Err("unexpected_refresh".into()),|_,_|Ok(signed(&t,"SYNTHETIC_ANSWER_NOT_PLAINTEXT_ON_DISK")))
+            .unwrap_err();
+        assert_eq!(err,"controlled_event_outcome_unknown");
+        let seen=server.finish();
+        let requests:Vec<_>=seen.iter().filter(|(k,_)|k=="result.submit").map(|(_,b)|b).collect();
+        assert_eq!(requests.len(),3);
+        assert!(requests.iter().all(|b|*b==requests[0]));
+        requests[0].to_vec()
+    }
+    #[test]fn encrypted_result_recovery_reuses_original_bytes_without_inference(){
+        use super::super::controlled_result_outbox_v1::{recover_one,Recovery};
+        let root=root();
+        let raw=create_pending(&root,LEASE);
+        let pending=pending_result(&root);
+        let disk=fs::read(&pending).unwrap();
+        assert!(disk.starts_with(b"SWROUT01"));
+        assert!(!disk.windows(b"SYNTHETIC_ANSWER_NOT_PLAINTEXT_ON_DISK".len()).any(|x|x==b"SYNTHETIC_ANSWER_NOT_PLAINTEXT_ON_DISK"));
+        assert!(!disk.windows(raw.len()).any(|x|x==raw.as_slice()));
+        #[cfg(unix)]{
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&pending).unwrap().permissions().mode()&0o777,0o600);
+        }
+        let server=backend("plain");
+        let transport=AttemptTransport::loopback_fixture(server.port).unwrap();
+        let stop=AtomicBool::new(false);let mut cursor=String::new();
+        let mut other=auth();other.provider_email="other@example.invalid".into();
+        assert_eq!(recover_one(&root,&hw(),KEY,&other,&transport,&stop,&mut cursor).unwrap(),Recovery::Idle);
+        assert_eq!(recover_one(&root,&hw(),KEY,&auth(),&transport,&stop,&mut cursor).unwrap(),Recovery::Admitted);
+        assert!(!pending.exists());
+        assert_eq!(recover_one(&root,&hw(),KEY,&auth(),&transport,&stop,&mut cursor).unwrap(),Recovery::Idle);
+        assert!(root.join(format!("{LEASE}.start")).is_file());
+        let again=run(task(false,LEASE),&hw(),KEY,auth(),&transport,&root,&stop,Duration::from_secs(5),
+            |_|Err("refresh".into()),|_,_|panic!("recovered lease reran inference"));
+        assert_eq!(again.unwrap_err(),"controlled_lease_already_started");
+        let got=server.finish();assert_eq!(got.len(),1);assert_eq!(got[0],("result.submit".into(),raw));
+        fs::remove_dir_all(root).unwrap();
+        println!("NATIVE_ENCRYPTED_EXACT_RESULT_RESTART_REPLAY=PASS");
+    }
+    #[test]fn corrupted_or_denied_result_is_held_without_legacy_retry(){
+        use super::super::controlled_result_outbox_v1::{recover_one,Recovery};
+        for corrupt in [true,false]{
+            let root=root();create_pending(&root,LEASE);
+            let pending=pending_result(&root);
+            if corrupt{let mut b=fs::read(&pending).unwrap();*b.last_mut().unwrap()^=1;fs::write(&pending,b).unwrap();}
+            let server=backend("deny-result");
+            let transport=AttemptTransport::loopback_fixture(server.port).unwrap();
+            let stop=AtomicBool::new(false);let mut cursor=String::new();
+            assert_eq!(recover_one(&root,&hw(),KEY,&auth(),&transport,&stop,&mut cursor).unwrap(),Recovery::Held);
+            assert!(pending.is_file());assert!(pending.with_extension("hold").is_file());
+            assert_eq!(recover_one(&root,&hw(),KEY,&auth(),&transport,&stop,&mut cursor).unwrap(),Recovery::Idle);
+            assert_eq!(server.finish().len(),if corrupt{0}else{1});
+            fs::remove_dir_all(root).unwrap();
+        }
+        println!("NATIVE_TAMPER_AND_TERMINAL_DENIAL_OUTBOX_HOLD=PASS");
     }
     #[test]fn bad_ack_and_local_stop_never_execute_or_submit(){
         let dir=root();let stop=AtomicBool::new(false);let server=backend("bad-start");let transport=AttemptTransport::loopback_fixture(server.port).unwrap();

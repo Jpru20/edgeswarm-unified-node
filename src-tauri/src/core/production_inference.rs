@@ -588,43 +588,36 @@ impl ProductionLlamaClient {
         );
 
         check_controlled_fence()?;
-        let response = self
-            .http
-            .post(format!(
-                "{}/v1/chat/completions",
-                self.base_url
-            ))
-            .header("Authorization", "Bearer no-key")
-            .json(&body)
-            .timeout(request_timeout_v1)
-            .send()
-            .map_err(|error| {
-                if error.is_timeout() {
+        // Controlled requests use an interruptible, isolated local HTTP
+        // connection. The legacy transport and existing SSE parser remain.
+        let response:Box<dyn std::io::Read+'_>=if let Some(fence)=controlled_fence{
+            use std::io::Read;
+            let (status,mut reader)=crate::core::controlled_runtime_http_v1::ControlledHttpReader::open(
+                &self.base_url,&body,request_timeout_v1,fence)?;
+            if !(200..300).contains(&status){
+                let mut raw=Vec::new();
+                let _=reader.by_ref().take(64*1024).read_to_end(&mut raw);
+                check_controlled_fence()?;
+                let body:String=String::from_utf8_lossy(&raw).replace('\r'," ").replace('\n'," ")
+                    .chars().take(800).collect();
+                return Err(runtime_http_failure_v176(status,&body));
+            }
+            Box::new(reader)
+        }else{
+            let response=self.http.post(format!("{}/v1/chat/completions",self.base_url))
+                .header("Authorization","Bearer no-key").json(&body).timeout(request_timeout_v1)
+                .send().map_err(|error|if error.is_timeout(){
                     "production_llama_stream_timeout".to_string()
-                } else {
-                    "production_llama_stream_request_failed".to_string()
-                }
-            })?;
-
-        check_controlled_fence()?;
-        let status = response.status();
-
-        if !status.is_success() {
-            let body =
-                response
-                    .text()
-                    .unwrap_or_default()
-                    .replace('\r', " ")
-                    .replace('\n', " ");
-
-            let body: String =
-                body
-                    .chars()
-                    .take(800)
-                    .collect();
-
-            return Err(runtime_http_failure_v176(status.as_u16(), &body));
-        }let reader = BufReader::new(response);
+                }else{"production_llama_stream_request_failed".to_string()})?;
+            let status=response.status();
+            if !status.is_success(){
+                let body=response.text().unwrap_or_default().replace('\r'," ").replace('\n'," ");
+                let body:String=body.chars().take(800).collect();
+                return Err(runtime_http_failure_v176(status.as_u16(),&body));
+            }
+            Box::new(response)
+        };
+        let reader=BufReader::new(response);
 
         let mut output = String::new();
 

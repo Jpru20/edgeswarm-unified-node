@@ -3319,6 +3319,8 @@ pub fn run_node_service(
 
     let mut last_hive_deployment_poll_v1 =
         Instant::now() - Duration::from_secs(120);
+    let mut last_controlled_outbox_scan_v1=Instant::now()-Duration::from_secs(30);
+    let mut controlled_outbox_cursor_v1=String::new();
 
     loop {
         if stop.load(Ordering::Acquire)
@@ -3327,6 +3329,31 @@ pub fn run_node_service(
             println!("NODE_SERVICE_STOP_REQUESTED=true");
             println!("NODE_SERVICE_STOPPED=true");
             return Ok(());
+        }
+
+        // Idle dispatcher only: replay at most one encrypted exact signed
+        // result, never start inference. Source activation remains locked.
+        if crate::core::controlled_execution_v1::enabled()
+            && !stop.load(Ordering::Acquire) && queued_claimed_tasks_v1.is_empty()
+            && last_controlled_outbox_scan_v1.elapsed()>=Duration::from_secs(30)
+            && crate::core::production_task_http::api_base()=="https://api.edgeswarm.io"{
+            last_controlled_outbox_scan_v1=Instant::now();
+            use crate::core::{controlled_result_outbox_v1::{recover_one,Recovery},
+                controlled_attempt_transport_v1::AttemptTransport};
+            let root=crate::adapters::app_data_dir().join("controlled-attempt-journal-v1");
+            let replay=AttemptTransport::approved_https("https://api.edgeswarm.io/","api.edgeswarm.io")
+                .and_then(|transport|recover_one(&root,&hardware,private_key.as_str(),
+                    &auth,&transport,stop.as_ref(),&mut controlled_outbox_cursor_v1));
+            match replay{
+                Ok(Recovery::Idle)=>{},
+                Ok(Recovery::AuthRefresh)=>{
+                    if let Ok(next)=crate::core::production_task_http::refresh_auth(&auth_client,&auth.access_token){
+                        if next.provider_email==auth.provider_email&&!next.access_token.is_empty(){auth=next;}
+                    }
+                }
+                Ok(outcome)=>println!("CONTROLLED_OUTBOX_RECOVERY={outcome:?}"),
+                Err(_)=>println!("CONTROLLED_OUTBOX_RECOVERY=review_required"),
+            }
         }
 
         // MANAGED_LLAMA_EXIT_GUARD_V1
