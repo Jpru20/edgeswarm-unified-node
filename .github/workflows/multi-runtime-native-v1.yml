@@ -14,6 +14,9 @@ on:
       - 'src-tauri/src/core/mod.rs'
       - 'src-tauri/src/core/production_task_http.rs'
       - 'src-tauri/src/core/controlled_attempt_transport_v1.rs'
+      - 'src-tauri/src/core/controlled_execution_v1.rs'
+      - 'src-tauri/src/core/task_client.rs'
+      - 'src-tauri/src/core/production_inference.rs'
       - 'src-tauri/src/core/dynamic_funding_v176.rs'
       - 'src-tauri/src/core/macos_model_retirement_v177.rs'
       - 'src-tauri/src/core/signed_model_registry.rs'
@@ -56,6 +59,9 @@ jobs:
           cargo test --locked --no-default-features --features dev-tools --lib attempt_cancellation_v1 -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib node_control_v1 -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib controlled_attempt_transport_v1 -- --nocapture
+          cargo test --locked --no-default-features --features dev-tools --lib controlled_execution_v1 -- --nocapture
+          cargo test --locked --no-default-features --features dev-tools --lib node_service -- --nocapture
+          cargo test --locked --no-default-features --features dev-tools --lib task_client -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib dynamic_funding_v176 -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib production_task_http -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib signed_model_registry -- --nocapture

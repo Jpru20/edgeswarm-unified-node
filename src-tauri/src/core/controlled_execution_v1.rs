@@ -1,0 +1,379 @@
+//! Exact native worker lifecycle. Source-locked until integrated release gates pass.
+//! The existing inference and result-signing authority is supplied by node_service.
+//! Never send a controlled job through a legacy progress, stream or result route.
+use super::{controlled_attempt_transport_v1::{AttemptTransport,BoundAssignment,EventPayload,PreparedEvent,EventReply},
+    production_task_http::LocalAuth,task_client::TaskEnvelope};
+use serde_json::{json,Value};
+use std::{fs::{self,OpenOptions,File},io::Write,path::Path,sync::{atomic::{AtomicBool,AtomicU64,Ordering},mpsc},thread,time::{Duration,Instant}};
+
+pub fn enabled()->bool{false} // Explicit release lock, not an env switch.
+
+fn profile(a:&BoundAssignment)->Result<(),String>{
+    let t=a.task();
+    let c=t.execution_contract.as_ref().ok_or("controlled_execution_contract_missing")?;
+    if t.attempt_id.is_some()||t.company_model.is_some()||t.vision_input.is_some()
+        ||t.selected_context_v1.is_some()||t.tool_contract.is_some()||t.dynamic_funding_v176.is_some()
+        ||a.binding().model_id=="lfm3:1.7b"
+        ||!t.required_model.as_deref().is_some_and(|s|s.starts_with("Neural-Inference-"))
+        ||!t.max_output_tokens.is_some_and(|n|n>0)
+        ||c.version.as_deref()!=Some("adaptive-execution-v1")
+        ||c.output_token_budget!=t.max_output_tokens||c.progress_reporting!=Some(true)
+        ||!c.absolute_ceiling_ms.is_some_and(|n|n>0)
+        ||t.prompt.trim().is_empty(){
+        return Err("controlled_native_profile_not_certified".into());
+    }
+    Ok(())
+}
+
+// The marker contains no prompt, output, bearer or key. Its presence,
+// even if an interrupted write is incomplete, permanently denies rerun of
+// the same lease. Existing global node-instance ownership remains in force.
+// The server owns superseding attempts; never delete markers to force a retry.
+fn reserve_execution(root:&Path,a:&BoundAssignment)->Result<String,String>{
+    if !root.is_absolute(){return Err("controlled_journal_path_invalid".into());}
+    let mut builder=fs::DirBuilder::new();builder.recursive(true);
+    #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
+    builder.create(root).map_err(|_|"controlled_journal_directory_failed")?;
+    if !fs::symlink_metadata(root).map_err(|_|"controlled_journal_directory_failed")?.file_type().is_dir(){
+        return Err("controlled_journal_not_directory".into());
+    }
+    let id=format!("ctl-{}",uuid::Uuid::new_v4().simple());
+    let path=root.join(format!("{}.start",a.binding().lease_id));
+    let mut options=OpenOptions::new();options.write(true).create_new(true);
+    #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
+    let mut file=options.open(path).map_err(|e|if e.kind()==std::io::ErrorKind::AlreadyExists{
+        "controlled_lease_already_started"
+    }else{"controlled_journal_open_failed"})?;
+    let record=serde_json::to_vec(&json!({"binding":a.binding(),"executionId":id}))
+        .map_err(|_|"controlled_journal_encode_failed")?;
+    file.write_all(&record).and_then(|_|file.sync_all()).map_err(|_|"controlled_journal_write_failed")?;
+    #[cfg(unix)] File::open(root).and_then(|f|f.sync_all()).map_err(|_|"controlled_journal_sync_failed")?;
+    Ok(id)
+}
+
+// Retry the original signed bytes only. Authentication may be refreshed
+// once without changing the provider identity. A policy denial or mismatched
+// acknowledgement is never converted to success or a legacy submission.
+fn send_exact(transport:&AttemptTransport,event:&PreparedEvent,auth:&mut LocalAuth,
+    refresh:&dyn Fn(&LocalAuth)->Result<LocalAuth,String>,stop:&AtomicBool,fence:&AtomicBool)
+    ->Result<EventReply,String>{
+    let mut refreshed=false;
+    for _ in 0..3{
+        if stop.load(Ordering::Acquire)||fence.load(Ordering::Acquire){
+            return Err("controlled_execution_fenced".into());
+        }
+        match transport.send(event,&auth.access_token){
+            Ok(reply) if reply.status==200=>return Ok(reply),
+            Ok(reply) if reply.status==401&&!refreshed=>{
+                let next=refresh(auth)?;
+                if next.provider_email!=auth.provider_email||next.access_token.is_empty(){
+                    return Err("controlled_auth_identity_changed".into());
+                }
+                *auth=next;refreshed=true;
+            }
+            Ok(reply) if matches!(reply.status,429|502|503|504)=>{},
+            Ok(_)=>return Err("controlled_event_denied".into()),
+            Err(_)=>{},
+        }
+    }
+    Err("controlled_event_outcome_unknown".into())
+}
+enum Frame{Chunk(String),Finish(bool)}
+fn elapsed(started:Instant)->u64{started.elapsed().as_millis().min(9_007_199_254_740_991) as u64}
+fn stream(a:&BoundAssignment,transport:&AttemptTransport,auth:&mut LocalAuth,
+    refresh:&dyn Fn(&LocalAuth)->Result<LocalAuth,String>,key:&str,id:&str,seq:u64,event:&str,payload:Value,
+    stop:&AtomicBool,fence:&AtomicBool)->Result<(),String>{
+    let p=a.prepare(id,seq,EventPayload::StreamFrame{event:event.into(),payload},key)?;
+    p.admitted_stream_review(&send_exact(transport,&p,auth,refresh,stop,fence)?)
+}
+fn progress(a:&BoundAssignment,transport:&AttemptTransport,auth:&mut LocalAuth,
+    refresh:&dyn Fn(&LocalAuth)->Result<LocalAuth,String>,key:&str,id:&str,seq:u64,chars:u64,started:Instant,
+    stop:&AtomicBool,fence:&AtomicBool)->Result<(),String>{
+    let p=a.prepare(id,seq,if seq==1{EventPayload::Started{elapsed_ms:elapsed(started)}}
+        else{EventPayload::Progress{output_chars:chars,elapsed_ms:elapsed(started)}},key)?;
+    p.admitted_progress(&send_exact(transport,&p,auth,refresh,stop,fence)?)
+}
+
+// A bounded streaming queue keeps backend/network latency off the runtime
+// callback. Overload or an unconfirmed event fences the attempt instead of
+// silently discarding an event and pretending it was admitted.
+fn enqueue_chunks(tx:&mpsc::SyncSender<Frame>,text:&str,fence:&AtomicBool){
+    let mut chunk=String::new();
+    for c in text.chars(){
+        if chunk.len()+c.len_utf8()>2048{
+            if tx.try_send(Frame::Chunk(std::mem::take(&mut chunk))).is_err(){
+                fence.store(true,Ordering::Release);return;
+            }
+        }
+        chunk.push(c);
+    }
+    if !chunk.is_empty()&&tx.try_send(Frame::Chunk(chunk)).is_err(){
+        fence.store(true,Ordering::Release);
+    }
+}
+
+pub(crate) fn run<F,R>(task:TaskEnvelope,hardware:&str,key:&str,mut auth:LocalAuth,
+    transport:&AttemptTransport,root:&Path,stop:&AtomicBool,interval:Duration,refresh:R,execute:F)->Result<(),String>
+where F:FnOnce(&mut dyn FnMut(&str),&AtomicBool)->Result<Value,String>,
+      R:Fn(&LocalAuth)->Result<LocalAuth,String>+Sync {
+    let a=BoundAssignment::from_task(task,hardware)?;
+    profile(&a)?;
+    if stop.load(Ordering::Acquire)||auth.access_token.is_empty()||interval.is_zero(){
+        return Err("controlled_execution_not_ready".into());
+    }
+    let id=reserve_execution(root,&a)?;
+    let fence=AtomicBool::new(false);
+    let chars=AtomicU64::new(0);
+    let started=Instant::now();
+    // Inference MUST NOT begin until exact start is confirmed.
+    progress(&a,transport,&mut auth,&refresh,key,&id,1,0,started,stop,&fence)?;
+    let realtime=a.task().streaming_contract.as_ref().and_then(|c|c.effective_mode.as_deref())==Some("realtime");
+    if realtime{
+        stream(&a,transport,&mut auth,&refresh,key,&id,1,"generation.started",
+            json!({"modelIdUsed":a.binding().model_id,"requiredModel":a.task().required_model}),stop,&fence)?;
+    }
+    let (tx,rx)=mpsc::sync_channel::<Frame>(32);
+    let output=thread::scope(|scope|{
+        let mut event_auth=auth.clone();
+        let event_fence=&fence;let event_chars=&chars;let a_ref=&a;let id_ref=&id;let refresh_ref=&refresh;
+        let worker=scope.spawn(move||->Result<(),String>{
+            let mut progress_seq=1u64;let mut stream_seq=1u64;let mut last=Instant::now();
+            let event_result=(||{
+                loop{
+                    if stop.load(Ordering::Acquire)||event_fence.load(Ordering::Acquire){
+                        return Err("controlled_execution_fenced".into());
+                    }
+                    if last.elapsed()>=interval{
+                        progress_seq+=1;
+                        progress(a_ref,transport,&mut event_auth,refresh_ref,key,id_ref,progress_seq,
+                            event_chars.load(Ordering::Acquire),started,stop,event_fence)?;
+                        last=Instant::now();
+                    }
+                    let wait=interval.saturating_sub(last.elapsed()).min(Duration::from_millis(100));
+                    match rx.recv_timeout(wait){
+                        Ok(Frame::Chunk(text))=>{
+                            if realtime{
+                                stream_seq+=1;
+                                stream(a_ref,transport,&mut event_auth,refresh_ref,key,id_ref,stream_seq,
+                                    "chunk",json!({"text":text}),stop,event_fence)?;
+                            }
+                        }
+                        Ok(Frame::Finish(success))=>{
+                            progress_seq+=1;
+                            progress(a_ref,transport,&mut event_auth,refresh_ref,key,id_ref,progress_seq,
+                                event_chars.load(Ordering::Acquire),started,stop,event_fence)?;
+                            if realtime{
+                                stream_seq+=1;
+                                let (event,payload)=if success{("generation.completed",json!({"outputComplete":true}))}
+                                    else{("generation.error",json!({"code":"controlled_generation_failed"}))};
+                                stream(a_ref,transport,&mut event_auth,refresh_ref,key,id_ref,stream_seq,event,payload,stop,event_fence)?;
+                            }
+                            return Ok(());
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout)=>{},
+                        Err(mpsc::RecvTimeoutError::Disconnected)=>return Err("controlled_worker_abandoned".into())
+                    }
+                }
+            })();
+            if event_result.is_err(){event_fence.store(true,Ordering::Release);}
+            event_result
+        });
+        let mut pending=String::new();let mut flushed=Instant::now();
+        let result=if stop.load(Ordering::Acquire)||fence.load(Ordering::Acquire){Err("controlled_execution_fenced".into())}
+        else{
+            execute(&mut |delta:&str|{
+                if stop.load(Ordering::Acquire){fence.store(true,Ordering::Release);}
+                if fence.load(Ordering::Acquire){return;}
+                let count=delta.chars().count() as u64;
+                let old=chars.fetch_add(count,Ordering::AcqRel);
+                if old.saturating_add(count)>10_000_000{fence.store(true,Ordering::Release);return;}
+                if realtime{
+                    pending.push_str(delta);
+                    if pending.len()>=384||flushed.elapsed()>=Duration::from_millis(250){
+                        enqueue_chunks(&tx,&pending,&fence);pending.clear();flushed=Instant::now();
+                    }
+                }
+            },&fence)
+        };
+        if !pending.is_empty()&&!fence.load(Ordering::Acquire){enqueue_chunks(&tx,&pending,&fence);}
+        let success=result.as_ref().is_ok_and(|v|v.pointer("/payload/status").and_then(Value::as_str)==Some("success")
+            &&v.pointer("/payload/finish_reason").and_then(Value::as_str)==Some("stop"));
+        if !fence.load(Ordering::Acquire){let _=tx.send(Frame::Finish(success));}
+        drop(tx);
+        worker.join().map_err(|_|"controlled_event_worker_panicked")??;
+        if fence.load(Ordering::Acquire)||stop.load(Ordering::Acquire){return Err("controlled_execution_fenced".into());}
+        result
+    })?;
+    if output.pointer("/payload/status").and_then(Value::as_str)!=Some("success"){
+        return Err("controlled_runtime_failure_requires_recovery".into());
+    }
+    // Preserve all existing signature and telemetry fields. No second
+    // inference, no transformed payload on retry, no completion assertion.
+    let original=serde_json::to_vec(&output).map_err(|_|"controlled_result_encode_failed")?;
+    let prepared=a.prepare_result(&id,1,&original,key)?;
+    prepared.received_for_verification(&send_exact(transport,&prepared,&mut auth,&refresh,stop,&fence)?)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use super::super::{node_control_wire_v1::AttemptEvent,production_inference::ProductionLlamaClient,
+        task_client::build_submit_result};
+    use base64::{Engine as _,engine::general_purpose::STANDARD};
+    use std::{io::{BufRead,BufReader,Read,Write},net::{TcpListener,TcpStream},
+        path::PathBuf,sync::{Arc,Mutex},thread::JoinHandle};
+    const KEY:&str="0000000000000000000000000000000000000000000000000000000000000001";
+    const WALLET:&str="0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
+    const EMAIL:&str="fixture@example.invalid";
+    const LEASE:&str="01234567-89ab-4cde-8fab-0123456789ab";
+    fn hw()->String{"a".repeat(64)}
+    fn task(realtime:bool,lease:&str)->TaskEnvelope{
+        serde_json::from_value(json!({"taskId":"101","prompt":"Explain why backups preserve recoverability.",
+            "requiredModel":"Neural-Inference-3B","selectedModel":"qwen2.5:3b","maxOutputTokens":128,
+            "executionContract":{"version":"adaptive-execution-v1","outputTokenBudget":128,"absoluteCeilingMs":5000,"progressReporting":true},
+            "streamingContract":{"effectiveMode":if realtime{"realtime"}else{"none"}},
+            "nodeControlV1":{"version":"node-control-attempt-v1","taskId":"101","hardwareId":hw(),"modelId":"qwen2.5:3b",
+                "attemptVersion":1,"leaseEpoch":0,"leaseId":lease}})).unwrap()
+    }
+    fn auth()->LocalAuth{LocalAuth{provider_email:EMAIL.into(),access_token:"fixture".into()}}
+    fn root()->PathBuf{std::env::temp_dir().join(format!("swarm-bound-worker-{}",uuid::Uuid::new_v4()))}
+    fn read_http(socket:&mut TcpStream)->(String,Vec<u8>){
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut r=BufReader::new(socket);let mut line=String::new();r.read_line(&mut line).unwrap();
+        let path=line.split_whitespace().nth(1).unwrap().to_string();let mut size=0usize;
+        loop{line.clear();assert_ne!(r.read_line(&mut line).unwrap(),0);
+            if line.trim().is_empty(){break;}
+            if let Some((k,v))=line.split_once(':'){if k.eq_ignore_ascii_case("content-length"){size=v.trim().parse().unwrap();}}
+        }
+        let mut body=vec![0;size];r.read_exact(&mut body).unwrap();(path,body)
+    }
+    fn reply(socket:&mut TcpStream,status:u16,media:&str,body:&[u8]){
+        write!(socket,"HTTP/1.1 {status} Fixture\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+        socket.write_all(body).unwrap();
+    }
+    struct Server{port:u16,done:Arc<AtomicBool>,join:JoinHandle<()>,seen:Arc<Mutex<Vec<(String,Vec<u8>)>>>}
+    impl Server{
+        fn finish(self)->Vec<(String,Vec<u8>)>{self.done.store(true,Ordering::Release);self.join.join().unwrap();self.seen.lock().unwrap().clone()}
+    }
+    fn backend(mode:&'static str)->Server{
+        let l=TcpListener::bind(("127.0.0.1",0)).unwrap();l.set_nonblocking(true).unwrap();let port=l.local_addr().unwrap().port();
+        let done=Arc::new(AtomicBool::new(false));let done2=done.clone();
+        let seen=Arc::new(Mutex::new(Vec::new()));let seen2=seen.clone();
+        let join=thread::spawn(move||{
+            let deadline=Instant::now()+Duration::from_secs(20);let mut lost_start=None::<Vec<u8>>;let mut lost_result=None::<Vec<u8>>;
+            while !done2.load(Ordering::Acquire)&&Instant::now()<deadline{
+                let (mut socket,_)=match l.accept(){Ok(x)=>x,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{thread::sleep(Duration::from_millis(2));continue;},Err(e)=>panic!("{e}")};
+                let (path,raw)=read_http(&mut socket);
+                let wire:Value=serde_json::from_slice(&raw).unwrap();
+                let event:AttemptEvent=serde_json::from_value(wire["event"].clone()).unwrap();
+                let payload=STANDARD.decode(wire["payloadBase64"].as_str().unwrap()).unwrap();
+                event.verify(&payload,wire["signature"].as_str().unwrap(),WALLET).unwrap();
+                seen2.lock().unwrap().push((event.event.clone(),raw.clone()));
+                let mut response=json!({"ok":true,"duplicate":false,"nodeControlV1":event.binding,
+                    "event":event.event,"executionId":event.execution_id,"sequence":event.sequence,"requestPayloadSha256":event.payload_sha256});
+                if event.event=="generation.started"{
+                    if mode=="bad-start"{response["executionId"]=json!("wrong");}
+                    if mode=="lost"{
+                        if let Some(prior)=&lost_start{assert_eq!(prior,&raw);response["duplicate"]=json!(true);}
+                        else{lost_start=Some(raw);continue;}
+                    }
+                }
+                if event.event=="generation.progress"&&mode=="deny-progress"{
+                    reply(&mut socket,409,"application/json",br#"{"ok":false,"reason":"node_control_attempt_fenced"}"#);continue;
+                }
+                if event.event=="stream.frame"{
+                    assert_eq!(path,"/v1/node/control/stream-frame");
+                    response["status"]=json!("frame_admitted_for_review");response["published"]=json!(false);
+                }
+                if event.event=="result.submit"{
+                    assert_eq!(path,"/v1/node/control/result");
+                    let p:Value=serde_json::from_slice(&payload).unwrap();
+                    assert_eq!(p["payload"]["status"],"success");assert_eq!(p["payload"]["requiredModel"],"Neural-Inference-3B");
+                    assert_eq!(p["payload"]["finish_reason"],"stop");
+                    if mode=="lost"{
+                        if let Some(prior)=&lost_result{assert_eq!(prior,&raw);response["duplicate"]=json!(true);}
+                        else{lost_result=Some(raw);continue;}
+                    }
+                    response["status"]=json!("received_for_verification");response["answerReady"]=json!(false);
+                }
+                reply(&mut socket,200,"application/json",&serde_json::to_vec(&response).unwrap());
+            }
+        });
+        Server{port,done,join,seen}
+    }
+    fn runtime()->(u16,JoinHandle<()>){
+        let l=TcpListener::bind(("127.0.0.1",0)).unwrap();let port=l.local_addr().unwrap().port();
+        let t=thread::spawn(move||loop{
+            let (mut socket,_)=l.accept().unwrap();let (path,raw)=read_http(&mut socket);
+            if path=="/props"{reply(&mut socket,200,"application/json",br#"{}"#);continue;}
+            assert_eq!(path,"/v1/chat/completions");let v:Value=serde_json::from_slice(&raw).unwrap();
+            assert_eq!(v["max_tokens"],128);assert_eq!(v["stream"],true);
+            assert_eq!(v["messages"][0]["content"],"Explain why backups preserve recoverability.");
+            let data=concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Backups preserve a known-good copy.\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":9}}\n\n",
+                "data: [DONE]\n\n");
+            reply(&mut socket,200,"text/event-stream",data.as_bytes());break;
+        });
+        (port,t)
+    }
+    fn signed(t:&TaskEnvelope,output:&str)->Value{
+        let mut v=serde_json::to_value(build_submit_result(t,output,EMAIL,WALLET,&hw(),KEY,10,"qwen2.5:3b","llama.cpp","cpu").unwrap()).unwrap();
+        v["payload"]["finish_reason"]=json!("stop");v
+    }
+    #[test]fn actual_runtime_exact_start_stream_and_result_retry(){
+        let dir=root();let t=task(true,LEASE);let server=backend("lost");
+        let transport=AttemptTransport::loopback_fixture(server.port).unwrap();
+        let (port,rt)=runtime();let llama=ProductionLlamaClient::new(format!("http://127.0.0.1:{port}")).unwrap();
+        let stop=AtomicBool::new(false);let seen=server.seen.clone();
+        run(t.clone(),&hw(),KEY,auth(),&transport,&dir,&stop,Duration::from_millis(20),
+            |_|Err("unexpected_refresh".into()),|callback,fence|{
+                assert_eq!(seen.lock().unwrap().iter().filter(|(k,_)|k=="generation.started").count(),2);
+                let r=llama.execute_customer_controlled_v1(&t.prompt,&t.prompt,Some(128),Some(5000),callback,fence)?;
+                assert_eq!(r.finish_reason.as_deref(),Some("stop"));assert_eq!(r.output_tokens,9);
+                Ok(signed(&t,&r.ai_output))
+            }).unwrap();
+        rt.join().unwrap();
+        // New invocation, same directory and lease cannot run again.
+        let again=run(t,&hw(),KEY,auth(),&transport,&dir,&stop,Duration::from_millis(20),|_|Err("refresh".into()),
+            |_,_|panic!("duplicate lease reached runtime"));
+        assert_eq!(again.unwrap_err(),"controlled_lease_already_started");
+        let requests=server.finish();
+        assert_eq!(requests.iter().filter(|(k,_)|k=="result.submit").count(),2);
+        assert!(requests.iter().any(|(k,_)|k=="generation.progress"));
+        assert_eq!(requests.iter().filter(|(k,_)|k=="stream.frame").count(),3);
+        let marker=fs::read_to_string(dir.join(format!("{LEASE}.start"))).unwrap();
+        assert!(!marker.contains("Backups")&&!marker.contains("fixture@example")&&!marker.contains(KEY));
+        fs::remove_dir_all(dir).unwrap();
+        println!("NATIVE_ACTUAL_RUNTIME_EXACT_START_RESULT_RETRY_AND_LEASE_RESTART_FENCE=PASS");
+    }
+    #[test]fn bad_ack_and_local_stop_never_execute_or_submit(){
+        let dir=root();let stop=AtomicBool::new(false);let server=backend("bad-start");let transport=AttemptTransport::loopback_fixture(server.port).unwrap();
+        let err=run(task(false,LEASE),&hw(),KEY,auth(),&transport,&dir,&stop,Duration::from_millis(20),|_|Err("refresh".into()),
+            |_,_|panic!("bad ack admitted runtime")).unwrap_err();
+        assert_eq!(err,"controlled_output_ack_identity_mismatch");
+        stop.store(true,Ordering::Release);
+        let err=run(task(false,"01234567-89ab-4cde-8fab-0123456789ac"),&hw(),KEY,auth(),&transport,&dir,&stop,Duration::from_millis(20),
+            |_|Err("refresh".into()),|_,_|panic!("STOP admitted runtime")).unwrap_err();
+        assert_eq!(err,"controlled_execution_not_ready");
+        assert_eq!(server.finish().len(),1);fs::remove_dir_all(dir).unwrap();
+        println!("NATIVE_BAD_START_ACK_AND_LOCAL_STOP_FENCE=PASS");
+    }
+    #[test]fn denied_progress_fences_output_without_shared_runtime_kill(){
+        let dir=root();let stop=AtomicBool::new(false);let server=backend("deny-progress");
+        let transport=AttemptTransport::loopback_fixture(server.port).unwrap();let t=task(false,LEASE);
+        let err=run(t.clone(),&hw(),KEY,auth(),&transport,&dir,&stop,Duration::from_millis(20),|_|Err("refresh".into()),|callback,fence|{
+            callback("synthetic partial");
+            let deadline=Instant::now()+Duration::from_secs(3);
+            while !fence.load(Ordering::Acquire)&&Instant::now()<deadline{thread::sleep(Duration::from_millis(5));}
+            assert!(fence.load(Ordering::Acquire));
+            // Even a runtime that drains and returns success cannot publish.
+            Ok(signed(&t,"synthetic result"))
+        }).unwrap_err();
+        assert_eq!(err,"controlled_event_denied");
+        assert!(!server.finish().iter().any(|(k,_)|k=="result.submit"));
+        fs::remove_dir_all(dir).unwrap();
+        println!("NATIVE_PROGRESS_DENIAL_FENCES_LATE_OUTPUT=PASS");
+    }
+}

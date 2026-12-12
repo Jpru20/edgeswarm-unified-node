@@ -208,10 +208,8 @@ pub mod node_evidence_inventory_v1;
 pub mod node_local_collection_v1;
 
 // Isolated node-control policy; no live control transport or worker integration.
-#[cfg(any(test, feature = "dev-tools"))]
 pub mod node_control_v1;
 
-#[cfg(any(test, feature = "dev-tools"))]
 pub mod node_control_wire_v1;
 #[cfg(any(test, feature = "dev-tools"))]
 pub mod idle_provisioning_v1;
@@ -221,5 +219,5 @@ pub mod node_control_client_v1;
 #[cfg(any(test, feature = "dev-tools"))]
 pub mod attempt_cancellation_v1;
 
-#[cfg(any(test, feature = "dev-tools"))]
 pub mod controlled_attempt_transport_v1;
+pub mod controlled_execution_v1;

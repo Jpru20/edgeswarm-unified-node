@@ -192,6 +192,9 @@ pub struct TaskEnvelope {
     pub task_id: Value,
 
     #[serde(default)]
+    pub node_control_v1: Option<crate::core::node_control_wire_v1::AttemptBinding>,
+
+    #[serde(default)]
     pub attempt_id: Option<String>,
 
     #[serde(default)]
@@ -595,6 +598,7 @@ mod tests {
     #[test]
     fn builds_signed_result_envelope() {
         let task = TaskEnvelope {
+            node_control_v1: None,
             dynamic_funding_v176: None,
             attempt_id: None,
             company_model: None,

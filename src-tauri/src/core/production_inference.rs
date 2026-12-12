@@ -433,6 +433,7 @@ impl ProductionLlamaClient {
             on_chunk,
             None,
             None,
+            None,
         )
     }
 
@@ -454,6 +455,7 @@ impl ProductionLlamaClient {
             on_chunk,
             None,
             None,
+            None,
         )
     }
 
@@ -466,10 +468,18 @@ impl ProductionLlamaClient {
         mut on_chunk: F,
         policy_prompt: Option<&str>,
         funding_v176: Option<&crate::core::dynamic_funding_v176::FundingSessionV176>,
+        controlled_fence: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<ProductionInferenceResult, String>
     where
         F: FnMut(&str),
     {
+        let check_controlled_fence=||->Result<(),String>{
+            if controlled_fence.is_some_and(|f|f.load(std::sync::atomic::Ordering::Acquire)){
+                return Err("controlled_execution_fenced".into());
+            }
+            Ok(())
+        };
+        check_controlled_fence()?;
         let prompt = prompt.trim();
 
         if prompt.is_empty() {
@@ -577,6 +587,7 @@ impl ProductionLlamaClient {
             request_timeout_v1.as_millis()
         );
 
+        check_controlled_fence()?;
         let response = self
             .http
             .post(format!(
@@ -595,6 +606,7 @@ impl ProductionLlamaClient {
                 }
             })?;
 
+        check_controlled_fence()?;
         let status = response.status();
 
         if !status.is_success() {
@@ -632,6 +644,7 @@ impl ProductionLlamaClient {
 
         let mut stream_done_v176 = false;
         for line_result in reader.lines() {
+            check_controlled_fence()?;
             if let Some(funding) = funding_v176 { funding.check()?; }
             let line =
                 line_result.map_err(|_| "production_llama_stream_read_failed".to_string())?;
@@ -733,6 +746,10 @@ impl ProductionLlamaClient {
             if !stream_done_v176 || !matches!(finish_reason.as_deref(), Some("stop" | "length")) {
                 return Err("funding_runtime_stream_incomplete".into());
             }
+        }
+        check_controlled_fence()?;
+        if controlled_fence.is_some() && (!stream_done_v176 || !matches!(finish_reason.as_deref(),Some("stop"|"length"))){
+            return Err("controlled_runtime_stream_incomplete".into());
         }
         let output = output.trim();
 
@@ -876,7 +893,7 @@ impl ProductionLlamaClient {
         } else if let Some(callback) = callback {
             self.execute_streaming_with_policy(
                 prompt,budget,adaptive,ceiling,callback,
-                Some(policy_prompt),funding_v176,
+                Some(policy_prompt),funding_v176,None,
             )
         } else {
             self.execute_with_policy(
@@ -884,6 +901,16 @@ impl ProductionLlamaClient {
                 false,Some(policy_prompt)
             )
         }
+    }
+
+    // Same production rendering, policy, usage and streaming parser. A
+    // fence closes the local response at the next readable boundary; this
+    // is not a certified physical abort of the shared runtime.
+    pub(crate) fn execute_customer_controlled_v1(
+        &self,prompt:&str,policy_prompt:&str,budget:Option<u64>,ceiling:Option<u64>,
+        callback:&mut dyn FnMut(&str),fence:&std::sync::atomic::AtomicBool
+    )->Result<ProductionInferenceResult,String>{
+        self.execute_streaming_with_policy(prompt,budget,true,ceiling,callback,Some(policy_prompt),None,Some(fence))
     }
 
     fn execute_with_policy(

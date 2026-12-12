@@ -2047,6 +2047,7 @@ mod tests {
 
     fn task_with_contract() -> TaskEnvelope {
         TaskEnvelope {
+            node_control_v1: None,
             dynamic_funding_v176: None,
             attempt_id: None,
             company_model: None,

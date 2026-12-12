@@ -9,7 +9,7 @@ use crate::core::{
     production_heartbeat::ProductionHeartbeatV1,
     production_inference::{ProductionLlamaClient, ProductionInferenceResult},
     production_task_http::{
-        poll_once, poll_once_with_limit, read_auth, send_heartbeat,
+        poll_once_with_limit_worker_v1, read_auth, send_heartbeat,
         send_stream_frame_with_retry, send_task_progress_with_retry,
         submit_with_retry,
     },
@@ -112,6 +112,15 @@ fn reject_invalid_task_admission_v171(
     hardware: &str,
     private_key: &str,
 ) -> Result<bool, String> {
+    if task.node_control_v1.is_some(){
+        // Never submit an invalid controlled job through the legacy
+        // vision/admission failure route.
+        if !crate::core::controlled_execution_v1::enabled() ||
+            crate::core::controlled_attempt_transport_v1::BoundAssignment::from_task(task.clone(),hardware).is_err(){
+            return Ok(true);
+        }
+        return Ok(false);
+    }
     let now_unix_v171 =
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -494,6 +503,7 @@ fn build_task_submit_payload(
     funding_stop_v176: &Arc<AtomicBool>,
     prestarted_funding_v176: Option<&crate::core::dynamic_funding_v176::FundingSessionV176>,
     accepted_answer_v1: Option<ProductionInferenceResult>,
+    controlled_fence_v1: Option<&AtomicBool>,
 ) -> Result<Value, String> {
     let deterministic_result_v176 = if task.dynamic_funding_v176.is_none() {
         deterministic_executor::execute(task)
@@ -671,6 +681,11 @@ fn build_task_submit_payload(
             effective_max_output_tokens_v1,
             false,None,Some(&prepared.assets),None,None
         )
+    } else if let Some(fence)=controlled_fence_v1 {
+        llama.execute_customer_controlled_v1(
+            &task.prompt,policy_prompt,effective_max_output_tokens_v1,
+            adaptive_absolute_ceiling_ms_v1,
+            on_chunk.ok_or("controlled_stream_callback_missing")?,fence)
     } else {
         llama.execute_customer_v176(
             &task.prompt, policy_prompt,
@@ -1279,6 +1294,39 @@ fn run_claimed_task_worker_v1(
         Option<crate::core::company_model::CompanyModelRuntimeKeyV1>,
     stop: Arc<AtomicBool>,
 ) -> Result<TaskWorkerOutcomeV1, String> {
+    if task.node_control_v1.is_some(){
+        use crate::core::{controlled_execution_v1,controlled_attempt_transport_v1::AttemptTransport};
+        if !controlled_execution_v1::enabled(){
+            return Err("controlled_native_execution_activation_locked".into());
+        }
+        if active_company_runtime_v1.is_some()||llama.is_none()
+            ||task.selected_model.as_deref()!=active_selected_model.as_deref()
+            ||task.required_model.as_deref()!=active_capability.as_deref(){
+            return Err("controlled_native_runtime_identity_mismatch".into());
+        }
+        let origin=crate::core::production_task_http::api_base();
+        if origin!="https://api.edgeswarm.io"{
+            return Err("controlled_event_origin_not_approved".into());
+        }
+        let transport=AttemptTransport::approved_https("https://api.edgeswarm.io/","api.edgeswarm.io")?;
+        let root=crate::adapters::app_data_dir().join("controlled-attempt-journal-v1");
+        let task_auth=auth.clone();
+        controlled_execution_v1::run(task.clone(),&hardware,private_key.as_str(),auth,&transport,
+            &root,stop.as_ref(),Duration::from_secs(5),
+            |stale|{
+                let client=SupabaseAuthClient::from_env()?;
+                crate::core::production_task_http::refresh_auth(&client,&stale.access_token)
+            },
+            |callback,fence|build_task_submit_payload(
+                &task,&task.prompt,llama.as_ref(),None,&task_auth.provider_email,
+                &wallet_address,&hardware,private_key.as_str(),active_selected_model.as_deref(),
+                active_capability.as_deref(),active_runtime.as_deref(),&runtime_acceleration,
+                true,Some(callback),&task_auth,"controlled", &stop,None,None,Some(fence)
+            )
+        )?;
+        println!("CONTROLLED_RESULT_RECEIVED_FOR_VERIFICATION=true");
+        return Ok(TaskWorkerOutcomeV1{correction_requested:false});
+    }
     // HIVE_COMPANY_MODEL_WORKER_AFFINITY_V1
     // Neither normal nor company tasks may cross runtime modes.
     match (&task.company_model, &active_company_runtime_v1) {
@@ -2019,7 +2067,7 @@ let mut submit_payload =
             },
             &auth, &execution_id_v1, &stop,
             retrieval_funding_v176.as_ref().ok().and_then(|s| s.as_ref()),
-            accepted_answer_v1.take(),
+            accepted_answer_v1.take(),None,
         )?
     };
 
@@ -3523,7 +3571,7 @@ pub fn run_node_service(
                 .drain(0..take_v1)
                 .collect::<Vec<_>>()
         } else {
-            let poll_v1 = match poll_once_with_limit(
+            let poll_v1 = match poll_once_with_limit_worker_v1(
                 &http,
                 &auth_client,
                 &mut auth,
@@ -4337,12 +4385,12 @@ pub fn run_node_service(
                         "CORRECTION_REDELIVERY_ATTEMPT={attempt_v1}"
                     );
 
-                    match poll_once(
+                    match poll_once_with_limit_worker_v1(
                         &http,
                         &auth_client,
                         &mut auth,
                         &hardware,
-                        &poll_capabilities,
+                        &poll_capabilities,1,
                     ) {
                         Ok(poll_v1) => {
                             for candidate_v1 in
@@ -4608,7 +4656,7 @@ pub fn run_node_service(
             }
 
             let refill_poll_v1 =
-                match poll_once_with_limit(
+                match poll_once_with_limit_worker_v1(
                     &http,
                     &auth_client,
                     &mut auth,
@@ -5155,7 +5203,7 @@ mod answer_first_handoff_tests_v1 {
             &auth.provider_email,"worker",&hardware,&key,
             Some("gemma4:e4b"),Some("Neural-Inference-7B"),
             Some("llama.cpp"),"metal",true,None,
-            &auth,"fixture-execution",&stop,None,Some(result)
+            &auth,"fixture-execution",&stop,None,Some(result),None
         ).unwrap();
 
         assert_eq!(payload["payload"]["status"],"success");

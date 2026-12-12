@@ -24,12 +24,14 @@ pub struct BoundAssignment{
 }
 
 impl BoundAssignment{
-    pub fn from_task_value(mut value:Value,hardware:&str)->Result<Self,String>{
-        let obj=value.as_object_mut().ok_or("controlled_task_not_object")?;
+    pub fn from_task_value(value:Value,hardware:&str)->Result<Self,String>{
+        let obj=value.as_object().ok_or("controlled_task_not_object")?;
         if obj.contains_key("node_control_v1"){return Err("controlled_task_noncanonical_binding".into());}
-        let raw=obj.remove("nodeControlV1").ok_or("controlled_task_binding_missing")?;
-        let binding:AttemptBinding=serde_json::from_value(raw).map_err(|_|"controlled_task_binding_invalid")?;
         let task:TaskEnvelope=serde_json::from_value(value).map_err(|_|"controlled_task_envelope_invalid")?;
+        Self::from_task(task,hardware)
+    }
+    pub fn from_task(task:TaskEnvelope,hardware:&str)->Result<Self,String>{
+        let binding=task.node_control_v1.clone().ok_or("controlled_task_binding_missing")?;
         let id=match &task.task_id{
             Value::String(s)=>s.clone(),
             Value::Number(n)=>n.as_u64().filter(|x|*x>0&&*x<=MAX_SAFE_INT)
@@ -178,6 +180,17 @@ impl PreparedEvent{
             v["executionId"].as_str()!=Some(self.event.execution_id.as_str())||
             v["sequence"].as_u64()!=Some(self.event.sequence){
             return Err("controlled_output_ack_identity_mismatch".into());
+        }
+        Ok(())
+    }
+
+    // Generation is permitted only after a response to this exact request.
+    // Funded grants retain their separate existing receipt validation.
+    pub fn admitted_progress(&self,reply:&EventReply)->Result<(),String>{
+        self.exact_output_ack(reply)?;
+        if !matches!(self.event.event.as_str(),"generation.started"|"generation.progress")||
+            reply.body["duplicate"].as_bool().is_none()||reply.body.get("funding").is_some(){
+            return Err("controlled_progress_receipt_invalid".into());
         }
         Ok(())
     }

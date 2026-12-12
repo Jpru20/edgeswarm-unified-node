@@ -279,18 +279,39 @@ fn decode_task_poll_body_v170(
 // signed transport/settlement path is connected. Do not silently drop the
 // server-issued lease identity from a JSON or compact task envelope.
 fn decode_legacy_assignment_body_v1(raw: &[u8]) -> Result<GetJobsResponse, String> {
-    let v: Value = serde_json::from_slice(raw)
-        .map_err(|_| "task_poll_response_invalid".to_string())?;
-    let controlled = |task: &Value| task.as_object()
-        .is_some_and(|o| o.contains_key("nodeControlV1") || o.contains_key("node_control_v1"));
-    if v.get("task").is_some_and(controlled)
-        || v.get("tasks").and_then(Value::as_array).is_some_and(|a| a.iter().any(controlled))
-    {
+    decode_assignment_body_v1(raw,None)
+}
+
+// The typed parser retains the original binding. A null/alias/mixed
+// controlled envelope never becomes an ordinary legacy assignment.
+fn decode_assignment_body_v1(raw:&[u8],controlled_hardware:Option<&str>)->Result<GetJobsResponse,String>{
+    let v:Value=serde_json::from_slice(raw).map_err(|_|"task_poll_response_invalid".to_string())?;
+    let has_binding=|task:&Value|task.as_object().is_some_and(|o|o.contains_key("nodeControlV1")||o.contains_key("node_control_v1"));
+    let jobs:Vec<&Value>=v.get("task").filter(|t|!t.is_null()).into_iter()
+        .chain(v.get("tasks").and_then(Value::as_array).into_iter().flatten())
+        .chain(v.get("jobs").and_then(Value::as_array).into_iter().flatten()).collect();
+    if controlled_hardware.is_none()&&jobs.iter().any(|t|has_binding(t)){
         return Err("controlled_assignment_requires_bound_transport".into());
     }
-    // Decode the original bytes so duplicate known fields are still rejected
-    // by the original typed deserializer (Value would collapse duplicates).
-    serde_json::from_slice(raw).map_err(|_| "task_poll_response_invalid".into())
+    // Parse the original bytes, not a Value reserialization, to reject
+    // duplicate known fields (including nodeControlV1).
+    let decoded:GetJobsResponse=serde_json::from_slice(raw).map_err(|_|"task_poll_response_invalid".to_string())?;
+    if let Some(hw)=controlled_hardware{
+        for job in &jobs{
+            if !has_binding(job)||job.get("node_control_v1").is_some()||job.get("nodeControlV1").map_or(true,Value::is_null){
+                return Err("controlled_assignment_requires_exact_binding".into());
+            }
+            crate::core::controlled_attempt_transport_v1::BoundAssignment::from_task_value((*job).clone(),hw)?;
+        }
+        for task in decoded.task.iter().chain(decoded.tasks.iter()){
+            crate::core::controlled_attempt_transport_v1::BoundAssignment::from_task(task.clone(),hw)?;
+        }
+        // Jobs-only compatibility aliases are never silently executed.
+        if !jobs.is_empty()&&decoded.task.is_none()&&decoded.tasks.is_empty(){
+            return Err("controlled_assignment_missing_primary_envelope".into());
+        }
+    }
+    Ok(decoded)
 }
 
 pub fn poll_once_with_limit(
@@ -301,7 +322,22 @@ pub fn poll_once_with_limit(
     capabilities: &[String],
     limit: u16,
 ) -> Result<GetJobsResponse, String> {
-    let url = build_poll_url_with_limit(
+    poll_once_with_limit_inner(http,auth_client,auth,hardware_id,capabilities,limit,false)
+}
+
+pub(crate) fn poll_once_with_limit_worker_v1(
+    http:&Client,auth_client:&SupabaseAuthClient,auth:&mut LocalAuth,hardware_id:&str,
+    capabilities:&[String],limit:u16
+)->Result<GetJobsResponse,String>{
+    poll_once_with_limit_inner(http,auth_client,auth,hardware_id,capabilities,limit,
+        crate::core::controlled_execution_v1::enabled())
+}
+
+fn poll_once_with_limit_inner(
+    http:&Client,auth_client:&SupabaseAuthClient,auth:&mut LocalAuth,hardware_id:&str,
+    capabilities:&[String],limit:u16,controlled:bool
+)->Result<GetJobsResponse,String>{
+    let mut url = build_poll_url_with_limit(
         hardware_id,
         &auth.provider_email,
         capabilities,
@@ -309,6 +345,13 @@ pub fn poll_once_with_limit(
         adapters::platform_name(),
         limit,
     )?;
+    // Only the source-certified shared node loop may advertise support.
+    if controlled{
+        if url.scheme()!="https"||url.host_str()!=Some("api.edgeswarm.io")||url.port_or_known_default()!=Some(443){
+            return Err("controlled_poll_origin_not_approved".into());
+        }
+        url.query_pairs_mut().append_pair("nodeControlProtocol","node-control-attempt-v1");
+    }
 
     for auth_try in 0..2 {
         let swct_v170 =
@@ -367,8 +410,15 @@ pub fn poll_once_with_limit(
             if bytes.len() > MAX_BODY {
                 return Err("task_poll_body_too_large".into());
             }
-            let mut decoded_v170 =
-                decode_task_poll_body_v170(&media, &bytes)?;
+            let mut decoded_v170=if controlled{
+                let raw=if media.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/vnd.swarm.swct.v1"){
+                    crate::core::swarm_compact_transport_v1::decode(crate::core::swarm_compact_transport_v1::Kind::Task,&bytes)
+                        .map_err(|_|"task_poll_swct_invalid".to_string())?
+                }else if media.is_empty()||media.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json"){
+                    bytes
+                }else{return Err("task_poll_media_type_invalid".into());};
+                decode_assignment_body_v1(&raw,Some(hardware_id))?
+            }else{decode_task_poll_body_v170(&media,&bytes)?};
             record_swct_result_ready_v170(
                 &mut decoded_v170, result_ready_v170
             );
@@ -384,7 +434,7 @@ pub fn poll_once_with_limit(
         if bytes.len() > MAX_BODY {
             return Err("task_poll_body_too_large".into());
         }
-        return decode_legacy_assignment_body_v1(&bytes);
+        return decode_assignment_body_v1(&bytes,if controlled{Some(hardware_id)}else{None});
     }
 
     Err("task_poll_auth_failed_after_refresh".into())
@@ -1276,5 +1326,30 @@ mod controlled_assignment_downgrade_tests {
         assert!(decode_legacy_assignment_body_v1(br#"{"tasks":[{"taskId":1,"prompt":"ordinary"}]}"#).is_ok());
         assert!(decode_legacy_assignment_body_v1(br#"{"task":{"taskId":1,"nodeControlV1":{}},"task":{"taskId":2}}"#).is_err());
         assert!(decode_legacy_assignment_body_v1(br#"{"task":{"taskId":1,"taskId":2}}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod native_bound_parser_tests_v1{
+    use super::*;
+    use serde_json::json;
+    #[test]fn retains_exact_binding_and_rejects_mixed_downgrade(){
+        let hw="a".repeat(64);
+        let b=json!({"version":"node-control-attempt-v1","taskId":"9007199254740993","hardwareId":hw,
+            "modelId":"qwen2.5:3b","attemptVersion":1,"leaseEpoch":0,"leaseId":"01234567-89ab-4cde-8fab-0123456789ab"});
+        let task=json!({"taskId":"9007199254740993","selectedModel":"qwen2.5:3b","prompt":"synthetic","nodeControlV1":b});
+        let raw=serde_json::to_vec(&json!({"task":task,"tasks":[task],"jobs":[task]})).unwrap();
+        let decoded=decode_assignment_body_v1(&raw,Some(&hw)).unwrap();
+        assert_eq!(decoded.tasks[0].node_control_v1.as_ref().unwrap().task_id,"9007199254740993");
+        assert!(decode_legacy_assignment_body_v1(&raw).is_err());
+        let mixed=serde_json::to_vec(&json!({"tasks":[task,{"taskId":2}]})).unwrap();
+        assert!(decode_assignment_body_v1(&mixed,Some(&hw)).is_err());
+        let alias=serde_json::to_vec(&json!({"tasks":[{"taskId":1,"node_control_v1":b}]})).unwrap();
+        assert!(decode_assignment_body_v1(&alias,Some(&hw)).is_err());
+        let null=serde_json::to_vec(&json!({"tasks":[{"taskId":1,"nodeControlV1":null}]})).unwrap();
+        assert!(decode_assignment_body_v1(&null,Some(&hw)).is_err());
+        let raw=serde_json::to_vec(&json!({"jobs":[task]})).unwrap();
+        assert!(decode_assignment_body_v1(&raw,Some(&hw)).is_err());
+        assert!(decode_legacy_assignment_body_v1(&raw).is_err());
     }
 }
