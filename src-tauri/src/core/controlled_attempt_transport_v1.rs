@@ -272,6 +272,37 @@ impl PreparedEvent{
         }
         Ok(())
     }
+
+    pub(crate) fn admitted_stream_delivery(&self,reply:&EventReply)->Result<(),String>{
+        self.exact_output_ack(reply)?;
+
+        let wire:SignedEvent=serde_json::from_slice(&self.body)
+            .map_err(|_|"controlled_stream_wire_invalid")?;
+        let original=zeroize::Zeroizing::new(
+            STANDARD.decode(&wire.payload_base64)
+                .map_err(|_|"controlled_stream_payload_invalid")?);
+        let frame:Value=serde_json::from_slice(&original)
+            .map_err(|_|"controlled_stream_payload_invalid")?;
+
+        let expected=match frame["event"].as_str(){
+            Some("generation.started"|"chunk")=>true,
+            Some("generation.completed"|"generation.error")=>false,
+            _=>return Err("controlled_stream_event_invalid".into())
+        };
+
+        let v=&reply.body;
+        if self.event.event!="stream.frame"
+            ||v["status"].as_str()!=Some("frame_admitted_for_delivery")
+            ||v["duplicate"].as_bool().is_none()
+            ||v["published"].as_bool()!=Some(expected)
+            ||v["publicationEligible"].as_bool()!=Some(expected)
+            ||v.get("answerReady").is_some()
+            ||v.get("paymentAuthorized").is_some(){
+            return Err("controlled_stream_delivery_receipt_invalid".into());
+        }
+        Ok(())
+    }
+
     pub fn admitted_stream_review(&self,reply:&EventReply)->Result<(),String>{
         self.exact_output_ack(reply)?;
         if self.event.event!="stream.frame"||reply.body["status"].as_str()!=Some("frame_admitted_for_review")||
@@ -482,6 +513,44 @@ mod tests{
         value["payload"]["aiOutput"]=json!("52");
         assert!(a.prepare_result("exec",1,&serde_json::to_vec(&value).unwrap(),KEY).is_err());
     }
+
+    #[test]fn exact_stream_delivery_ack_requires_publication_policy(){
+        let a=BoundAssignment::from_task_value(task(),&"a".repeat(64)).unwrap();
+
+        for (name,payload,published) in [
+            ("chunk",json!({"text":"51"}),true),
+            ("generation.completed",json!({"outputComplete":true}),false)
+        ] {
+            let p=a.prepare("exec",2,
+                EventPayload::StreamFrame{event:name.into(),payload},KEY).unwrap();
+            let v=json!({"ok":true,"duplicate":false,
+                "nodeControlV1":a.binding(),
+                "requestPayloadSha256":p.event.payload_sha256,
+                "event":"stream.frame","executionId":"exec","sequence":2,
+                "status":"frame_admitted_for_delivery",
+                "published":published,"publicationEligible":published});
+
+            assert!(p.admitted_stream_delivery(
+                &EventReply{status:200,body:v.clone()}).is_ok());
+
+            let mut bad=v.clone();
+            bad["published"]=json!(!published);
+            assert!(p.admitted_stream_delivery(
+                &EventReply{status:200,body:bad}).is_err());
+
+            let mut bad=v.clone();
+            bad["status"]=json!("frame_admitted_for_review");
+            assert!(p.admitted_stream_delivery(
+                &EventReply{status:200,body:bad}).is_err());
+
+            let mut bad=v.clone();
+            bad["sequence"]=json!(3);
+            assert!(p.admitted_stream_delivery(
+                &EventReply{status:200,body:bad}).is_err());
+        }
+        println!("NATIVE_EXACT_STREAM_DELIVERY_ACK=PASS");
+    }
+
     #[test]fn stream_review_ack_is_never_customer_delivery(){
         let a=BoundAssignment::from_task_value(task(),&"a".repeat(64)).unwrap();
         let p=a.prepare("exec",2,EventPayload::StreamFrame{event:"chunk".into(),payload:json!({"text":"51"})},KEY).unwrap();

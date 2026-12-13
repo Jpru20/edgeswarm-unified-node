@@ -87,7 +87,7 @@ fn stream(a:&BoundAssignment,transport:&AttemptTransport,auth:&mut LocalAuth,
     refresh:&dyn Fn(&LocalAuth)->Result<LocalAuth,String>,key:&str,id:&str,seq:u64,event:&str,payload:Value,
     stop:&AtomicBool,fence:&AtomicBool)->Result<(),String>{
     let p=a.prepare(id,seq,EventPayload::StreamFrame{event:event.into(),payload},key)?;
-    p.admitted_stream_review(&send_exact(transport,&p,auth,refresh,stop,fence)?)
+    p.admitted_stream_delivery(&send_exact(transport,&p,auth,refresh,stop,fence)?)
 }
 fn progress(a:&BoundAssignment,transport:&AttemptTransport,auth:&mut LocalAuth,
     refresh:&dyn Fn(&LocalAuth)->Result<LocalAuth,String>,key:&str,id:&str,seq:u64,chars:u64,started:Instant,
@@ -369,7 +369,11 @@ mod tests{
                 }
                 if event.event=="stream.frame"{
                     assert_eq!(path,"/v1/node/control/stream-frame");
-                    response["status"]=json!("frame_admitted_for_review");response["published"]=json!(false);
+                    let frame:Value=serde_json::from_slice(&payload).unwrap();
+                    let published=matches!(frame["event"].as_str(),Some("generation.started"|"chunk"));
+                    response["status"]=json!("frame_admitted_for_delivery");
+                    response["published"]=json!(published);
+                    response["publicationEligible"]=json!(published);
                 }
                 if event.event=="result.submit"{
                     assert_eq!(path,"/v1/node/control/result");
