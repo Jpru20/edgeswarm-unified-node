@@ -111,6 +111,12 @@ fn signed_control_selftest(exe:PathBuf)->Result<(),String>{
     const SERVER:&str="0x2b5ad5c4795c026514f8317c7a215e218dccd6cf";
     fn poll(store:&ControlStore,mode:&'static str,revision:u64,epoch:u64,intent:LocalIntent)
         ->Result<FreshControl,String>{
+        poll_operation(store,mode,revision,epoch,intent,"none",false)
+    }
+
+    fn poll_operation(store:&ControlStore,mode:&'static str,revision:u64,epoch:u64,
+        intent:LocalIntent,operation:&'static str,grant:bool)
+        ->Result<FreshControl,String>{
         let listener=TcpListener::bind(("127.0.0.1",0)).map_err(|e|e.to_string())?;
         let port=listener.local_addr().map_err(|e|e.to_string())?.port();
         let server=thread::spawn(move||->Result<(),String>{
@@ -138,8 +144,8 @@ fn signed_control_selftest(exe:PathBuf)->Result<(),String>{
             }
             let now=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"fixture_control_clock")?.as_millis() as u64;
             let w=ControlWire{version:"node-control-snapshot-v1".into(),hardware_id:p.hardware_id,
-                revision,lease_epoch:epoch,mode:mode.into(),operation:"none".into(),
-                command_id:Some(format!("{revision:032x}")),maintenance_granted:false,request_nonce:p.nonce,
+                revision,lease_epoch:epoch,mode:mode.into(),operation:operation.into(),
+                command_id:Some(format!("{revision:032x}")),maintenance_granted:grant,request_nonce:p.nonce,
                 issued_at_ms:now,expires_at_ms:now+30_000};
             let signature=sign_eip191_message_v1(&w.message()?,SERVER_KEY)?;
             let raw=serde_json::to_vec(&SignedControl{snapshot:w,signature}).map_err(|_|"fixture_control_json")?;
@@ -175,6 +181,68 @@ fn signed_control_selftest(exe:PathBuf)->Result<(),String>{
         if decide(Inputs{hardware_id:&hw,local_intent:LocalIntent::UserStopped,verified_snapshot:Some(&a.snapshot),
             control_fresh:a.fresh(),maintenance_granted:a.maintenance_granted(),worker:Worker::Stopped,
             active_attempts:0,journal:None})!=Plan::KeepStopped{return Err("control_probe_local_stop_overridden".into());}
+    }
+    {
+        use edgeswarm_unified_node_lib::runtime::{
+            managed_runtime_v1::ManagedRuntimeV1,
+            llama_process::LlamaProcessConfig,
+            multi_runtime_v1::Engine,
+        };
+        use edgeswarm_unified_node_lib::core::node_control_v1::{Journal,Operation,Phase};
+        use edgeswarm_unified_node_lib::core::production_inference::ProductionLlamaClient;
+
+        let store=ControlStore::open(&dir.join("drain"),&hw,SERVER)?;
+        let plan=|f:&FreshControl,w:Worker,n:u32,j:Option<&Journal>|decide(Inputs{
+            hardware_id:&hw,local_intent:LocalIntent::Running,
+            verified_snapshot:Some(&f.snapshot),control_fresh:f.fresh(),
+            maintenance_granted:f.maintenance_granted(),worker:w,
+            active_attempts:n,journal:j,
+        });
+        let active=poll(&store,"active",1,0,LocalIntent::Running)?;
+        assert_eq!(plan(&active,Worker::Stopped,0,None),Plan::StartApprovedWorker);
+
+        let config=LlamaProcessConfig{
+            executable:exe.clone(),model_path:exe.clone(),
+            lora_adapter_path:None,vision_projector_path:None,
+            host:"127.0.0.1".into(),port:free_port()?,context_tokens:0,
+            threads:1,gpu_layers:0,startup_timeout:Duration::from_secs(8),
+        };
+        let mut runtime=ManagedRuntimeV1::start(Engine::LlamaCpp,&config)?;
+
+        let drain=poll(&store,"draining",2,0,LocalIntent::Running)?;
+        assert_eq!(plan(&drain,Worker::ApprovedReady,2,None),Plan::DrainExisting);
+        assert_eq!(plan(&drain,Worker::ApprovedReady,1,None),Plan::DrainExisting);
+        assert!(runtime.observed_exit_v1()?.is_none());
+        ProductionLlamaClient::new(runtime.base_url())?.health_check()?;
+
+        assert_eq!(plan(&drain,Worker::ApprovedReady,0,None),Plan::StopOwnedWorker);
+        runtime.stop_verified_v1()?;
+        assert!(runtime.observed_exit_v1()?.is_some());
+        drop(runtime);
+        println!("GRACEFUL_DRAIN_OWNED_PROCESS_STOP=PASS");
+
+        let restart=poll_operation(&store,"draining",3,0,
+            LocalIntent::Running,"restart_worker",true)?;
+        assert_eq!(plan(&restart,Worker::Stopped,0,None),
+            Plan::BeginMaintenance(Operation::RestartWorker));
+
+        let mut runtime=ManagedRuntimeV1::start(Engine::LlamaCpp,&config)?;
+        ProductionLlamaClient::new(runtime.base_url())?.health_check()?;
+
+        let journal=Journal{
+            hardware_id:hw.clone(),revision:restart.snapshot.revision,
+            command_id:restart.snapshot.command_id.clone().ok_or("command_missing")?,
+            operation:Operation::RestartWorker,phase:Phase::Succeeded,
+        };
+        assert_eq!(plan(&restart,Worker::ApprovedReady,0,Some(&journal)),
+            Plan::AwaitVerifiedResume);
+
+        let resumed=poll(&store,"active",4,0,LocalIntent::Running)?;
+        assert_eq!(plan(&resumed,Worker::ApprovedReady,0,Some(&journal)),
+            Plan::ServeApprovedWork);
+
+        runtime.stop_verified_v1()?;
+        println!("SIGNED_RESTART_AND_RESUME=PASS");
     }
     fs::remove_dir_all(dir).map_err(|_|"control_probe_cleanup")?;
     println!("SIGNED_CONTROL_OWNED_WORKER_QUARANTINE=PASS");
