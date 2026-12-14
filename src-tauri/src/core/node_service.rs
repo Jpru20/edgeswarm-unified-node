@@ -1220,6 +1220,17 @@ fn sync_recommended_model_pack_v171(
         "MODEL_PROVISIONING_STARTED=true"
     );
 
+    let signed_registry =
+        crate::core::signed_model_registry::fetch_signed_model_registry_v171()?;
+
+    crate::core::model_provisioning::bind_signed_recommendation_v1(
+        &mut pending,
+        &signed_registry.payload.models,
+        state.hardware.total_memory_bytes,
+    )?;
+
+    println!("MODEL_PACK_SIGNED_ARTIFACT_BINDING=PASS");
+
     let paths =
         provision_recommendation_v1(
             &pending,

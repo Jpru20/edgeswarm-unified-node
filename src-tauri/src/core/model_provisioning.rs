@@ -569,6 +569,15 @@ fn download_artifact_v1(
     }
 
     let total = remote_artifact_size_v1(client, artifact)?;
+    let required = total.checked_mul(2)
+        .and_then(|n| n.checked_add(1024*1024*1024))
+        .ok_or("model_download_disk_budget_overflow")?;
+    let available = fs2::available_space(root)
+        .map_err(|_| "model_download_disk_capacity_unavailable")?;
+    if available < required {
+        return Err("model_download_insufficient_staging_space".into());
+    }
+
     if total == 0 {
         return Err("model_download_size_zero".into());
     }
@@ -630,11 +639,16 @@ fn download_artifact_v1(
             download_range_part_v1(c, a, path, start, end, pr, total, session_start, started)
         }));
     }
+    let mut failure = None;
     for handle in handles {
-        handle
-            .join()
-            .map_err(|_| "model_range_worker_panicked".to_string())??;
+        let result = handle.join()
+            .map_err(|_| "model_range_worker_panicked".to_string())
+            .and_then(|result| result);
+        if let Err(error) = result {
+            if failure.is_none() { failure = Some(error); }
+        }
     }
+    if let Some(error) = failure { return Err(error); }
 
     let ordered = parts.into_iter().map(|(p, _, _)| p).collect::<Vec<_>>();
     let installed = assemble_verified_model_v1(
@@ -656,6 +670,33 @@ fn download_artifact_v1(
         crate::core::macos_model_retirement_v177::record_new_download(root, artifact);
     }
     Ok(installed)
+}
+
+pub(crate) fn bind_signed_recommendation_v1(
+    recommendation: &mut ModelRecommendationV1,
+    definitions: &[crate::core::signed_model_registry::SignedModelDefinitionV1],
+    ram_bytes: u64,
+) -> Result<(), String> {
+    if recommendation.runtime != "llama.cpp" || recommendation.download_blocked {
+        return Err("provisioning_runtime_or_download_blocked".into());
+    }
+    let mut names = std::collections::HashSet::new();
+    for file in &mut recommendation.files {
+        if !names.insert(file.filename.to_ascii_lowercase()) {
+            return Err("provisioning_duplicate_filename".into());
+        }
+        let matches = definitions.iter().filter(|d| d.runtime == "llama.cpp"
+            && ram_bytes >= u64::from(d.min_ram_gb)*1024*1024*1024
+            && file.model_id.as_ref().map_or(true, |id| id == &d.selected_model || id == &d.artifact_id))
+            .flat_map(|d| d.artifacts.iter())
+            .filter(|a| a.filename == file.filename && a.artifact_role == file.artifact_role
+                && a.sha256.eq_ignore_ascii_case(&file.sha256)).collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err("provisioning_signed_artifact_identity_mismatch".into());
+        }
+        file.download_url = matches[0].download_url.clone();
+    }
+    Ok(())
 }
 
 pub fn provision_recommendation_v1(
@@ -703,6 +744,33 @@ pub fn provision_recommendation_v1(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn signed_provisioning_rejects_unapproved_artifacts() {
+        let sha = "a".repeat(64);
+        let definition = serde_json::from_value::<crate::core::signed_model_registry::SignedModelDefinitionV1>(json!({
+            "selectedModel":"test:7b","artifactId":"test","capability":"Neural-Inference-7B",
+            "tier":3,"runtime":"llama.cpp","minRamGb":16,"defaultCtx":4096,
+            "defaultMaxTokens":512,"allowedMaxTokens":4096,"experimental":false,
+            "priority":1,"quantization":"Q4_K_M","patterns":["*.gguf"],
+            "artifacts":[{"artifactRole":"model","filename":"test.gguf",
+                "downloadUrl":"https://approved.example/test.gguf","sha256":sha}]
+        })).unwrap();
+        let mut r = ModelRecommendationV1 {
+            model_id:"test:7b".into(),capability:None,runtime:"llama.cpp".into(),
+            level:3,should_download:true,download_blocked:false,
+            files:vec![ModelArtifactV1{model_id:Some("test:7b".into()),
+                filename:"test.gguf".into(),download_url:"https://other.example/test.gguf".into(),
+                sha256:"a".repeat(64),artifact_role:"model".into()}],
+        };
+        let defs = [definition];
+        let ram = 32u64*1024*1024*1024;
+        assert!(bind_signed_recommendation_v1(&mut r,&defs,ram).is_ok());
+        assert_eq!(r.files[0].download_url,"https://approved.example/test.gguf");
+        assert!(bind_signed_recommendation_v1(&mut r,&defs,1).is_err());
+        r.files[0].sha256 = "b".repeat(64);
+        assert!(bind_signed_recommendation_v1(&mut r,&defs,ram).is_err());
+    }
 
     #[test]
     fn parses_multi_file_pack_and_requires_sha() {
