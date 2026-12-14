@@ -3,7 +3,7 @@ use crate::{
         capacity::CapacityCertificateV1,
         capacity_policy::{CapacityPolicy, CAPACITY_POLICY_VERSION_V2},
         capacity_store::{load_certificate, save_certificate},
-        certificate_match::sha256_file,
+        certificate_match::sha256_file_guarded_v1,
         certification_runner::CertificationRunner,
         certification_workload::{bind_neural_realworld_pack_v1, built_in_neural_realworld_v1},
         model_discovery::discover_models,
@@ -25,6 +25,7 @@ use serde_json::Value;
 use std::{
     path::Path,
     process::Command,
+    sync::{Arc,atomic::{AtomicBool,Ordering}},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -164,6 +165,20 @@ pub fn certify_model_path_v1(
     model_path_string: String,
     runtime_path_string: String,
 ) -> Result<(), String> {
+    certify_model_path_guarded_v1(model_path_string,runtime_path_string,None)
+}
+
+pub(crate) fn certify_model_path_guarded_v1(
+    model_path_string:String,runtime_path_string:String,
+    cancel:Option<Arc<AtomicBool>>,
+)->Result<(),String>{
+    let check=||->Result<(),String>{
+        if cancel.as_ref().is_some_and(|v|v.load(Ordering::Acquire)){
+            return Err("capacity_certification_cancelled".into());
+        }
+        Ok(())
+    };
+    check()?;
     let model_path = Path::new(&model_path_string);
     let runtime_path = Path::new(&runtime_path_string);
 
@@ -175,7 +190,7 @@ pub fn certify_model_path_v1(
         return Err("runtime_file_missing".into());
     }
 
-    let model_sha = sha256_file(model_path)?;
+    let model_sha = sha256_file_guarded_v1(model_path,&check)?;
 
     let signed_definition_v171 =
         signed_model_definition_for_sha_v171(
@@ -296,8 +311,13 @@ pub fn certify_model_path_v1(
     println!("MODEL_CAPABILITY={model_capability}");
     println!("GPU_LAYERS={}", runtime_config.gpu_layers);
 
-    let managed_runtime =
-        start_managed_llama_with_cpu_fallback_v1(&runtime_config)?;
+    let mut managed_runtime=if cancel.is_some(){
+        crate::runtime::llama_process::ManagedLlamaProcess::start_guarded_v1(
+            &runtime_config,&check)?
+    }else{
+        start_managed_llama_with_cpu_fallback_v1(&runtime_config)?
+    };
+    check()?;
     let runtime_version =
         runtime_version(managed_runtime.executable_path())?;
     let runtime_acceleration =
@@ -342,6 +362,7 @@ pub fn certify_model_path_v1(
 
     println!("SELECTED_MODEL={selected_model}");
     let mut executor = LlamaCppHttpExecutor::new_for_model(runtime_base_url, &selected_model)?;
+    executor.set_cancel_v1(cancel.clone());
 
     println!("REAL_CERTIFICATION_STARTED=true");
     println!("PACK_ID={}", pack.pack_id);
@@ -356,8 +377,27 @@ pub fn certify_model_path_v1(
         pack.workloads.len(),
     );
 
+    let result=if cancel.is_some(){
+        std::thread::scope(|scope|{
+            let job=scope.spawn(||runner.run(&pack,&mut executor));
+            let mut stop_error=None;
+            while !job.is_finished(){
+                if check().is_err(){
+                    stop_error=managed_runtime.stop_verified_v1().err();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let result=job.join().map_err(|_|"certification_worker_panicked".to_string())?;
+            if let Some(error)=stop_error{return Err(error);}
+            check()?;
+            result
+        })
+    }else{
+        runner.run(&pack,&mut executor)
+    };
     let report =
-        match runner.run(&pack, &mut executor) {
+        match result {
             Ok(report) => report,
             Err(error) => {
                 crate::core::certification_progress::certification_error_v1(
@@ -440,6 +480,9 @@ pub fn certify_model_path_v1(
         samples: report.samples.clone(),
     };
 
+    check()?;
+    if cancel.is_some(){managed_runtime.stop_verified_v1()?;}
+    check()?;
     let path = save_certificate(&certificate)?;
     let loaded = load_certificate(&path)?;
 

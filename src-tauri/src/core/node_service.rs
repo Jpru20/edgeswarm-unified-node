@@ -2597,6 +2597,93 @@ struct IdleModelMigrationV177 {
     fallback_acceleration: String,
 }
 
+fn monitor_maintenance_job_v1<T:Send>(
+    interval:Duration,
+    mut running:impl FnMut()->bool,
+    mut renew:impl FnMut()->Result<(),String>,
+    work:impl FnOnce(Arc<AtomicBool>)->Result<T,String>+Send,
+)->Result<T,String>{
+    if !running(){return Err("maintenance_local_stop".into());}
+    renew()?;
+    let cancel=Arc::new(AtomicBool::new(false));
+    let result=thread::scope(|scope|{
+        let flag=cancel.clone();
+        let job=scope.spawn(move||work(flag));
+        let mut next=Instant::now()+interval;
+        let mut failure=None;
+        while !job.is_finished(){
+            if !running(){
+                failure=Some("maintenance_local_stop".to_string());
+            }else if Instant::now()>=next{
+                if let Err(error)=renew(){failure=Some(error);}
+                next=Instant::now()+interval;
+            }
+            if failure.is_some(){
+                cancel.store(true,Ordering::Release);
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let result=job.join().map_err(|_|"maintenance_worker_panicked".to_string())?;
+        if let Some(error)=failure{return Err(error);}
+        result
+    })?;
+    if !running(){return Err("maintenance_local_stop".into());}
+    renew()?;
+    Ok(result)
+}
+
+struct ControlledModelMaintenanceV1<'a>{
+    client:&'a crate::core::node_control_client_v1::ControlClient,
+    store:&'a crate::core::node_control_client_v1::ControlStore,
+    auth_client:&'a SupabaseAuthClient,
+    auth:&'a mut crate::core::production_task_http::LocalAuth,
+    wallet:&'a str,
+    key:&'a str,
+    stop:&'a AtomicBool,
+    expected:crate::core::node_control_v1::Snapshot,
+    held:ProductionHeartbeatV1,
+    http:Client,
+}
+
+impl ControlledModelMaintenanceV1<'_>{
+    fn renew(&mut self)->Result<crate::core::node_control_client_v1::FreshControl,String>{
+        use crate::core::node_control_v1::LocalIntent;
+        if !controlled_local_running_v1(self.stop){
+            return Err("maintenance_local_stop".into());
+        }
+        #[cfg(target_os="linux")]
+        crate::core::linux_update_v181::ensure_start_allowed_v181(true)?;
+        send_heartbeat(&self.http,self.auth_client,self.auth,&self.held)?;
+        let fresh=self.client.poll(self.store,self.wallet,self.key,
+            &self.auth.access_token,LocalIntent::Running)?;
+        if fresh.snapshot!=self.expected||!fresh.maintenance_granted()
+            ||!controlled_local_running_v1(self.stop){
+            return Err("maintenance_authorization_changed".into());
+        }
+        Ok(fresh)
+    }
+
+    fn run<T:Send>(&mut self,
+        work:impl FnOnce(Arc<AtomicBool>)->Result<T,String>+Send,
+    )->Result<T,String>{
+        let stop=self.stop;
+        monitor_maintenance_job_v1(Duration::from_secs(5),
+            ||controlled_local_running_v1(stop),
+            ||self.renew().map(|_|()),work)
+    }
+
+    fn started(&mut self)->Result<(),String>{
+        use crate::core::node_control_v1::LocalIntent;
+        let fresh=self.renew()?;
+        self.client.report(self.store,&fresh,self.wallet,self.key,
+            &self.auth.access_token,LocalIntent::Running,"started",
+            self.held.model_id.as_deref().ok_or("maintenance_model_missing")?,
+            self.held.metadata.runtime_sha256.as_deref()
+                .ok_or("maintenance_release_missing")?)
+    }
+}
+
 fn controlled_local_running_v1(stop:&AtomicBool)->bool {
     use crate::core::desired_state::{effective_desired_node_state_v1,DesiredNodeStateV1};
     !stop.load(Ordering::Acquire)
@@ -2670,6 +2757,161 @@ fn controlled_restart_identity_v1(
     Ok(crate::core::node_control_wire_v1::digest(&raw))
 }
 
+fn check_refresh_registry_v1(
+    previous:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
+    fresh:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
+    state:&NodeState,
+    target:&crate::core::signed_model_registry::SignedModelDefinitionV1,
+)->Result<(),String>{
+    if fresh.payload.issued_at_unix<previous.payload.issued_at_unix
+        || !compatible_registry_refresh_v177(&previous.payload.models,
+            &fresh.payload.models,&state.models){
+        return Err("idle_registry_changed".into());
+    }
+    let next=fresh.payload.models.iter().find(|d|d.selected_model==target.selected_model)
+        .ok_or("idle_target_no_longer_approved")?;
+    let mut pinned=target.clone();
+    pinned.priority=next.priority;
+    if &pinned!=next || !crate::core::model_provisioning::idle_text_definition_allowed_v1(
+        next,fresh,state.hardware.total_memory_bytes){
+        return Err("idle_target_definition_changed".into());
+    }
+    Ok(())
+}
+
+struct ControlledRefreshActivationV1{
+    state:NodeState,
+    selected:String,
+    acceleration:String,
+    limit:u16,
+    heartbeat:ProductionHeartbeatV1,
+    runtime:ManagedRuntimeV1,
+    local:ProductionLlamaClient,
+}
+
+fn execute_controlled_model_refresh_v1(
+    m:&mut ControlledModelMaintenanceV1<'_>,
+    journal:&crate::core::idle_provisioning_v1::JournalStore,
+    state:&NodeState,current:&str,
+    managed:&mut Option<ManagedRuntimeV1>,
+    local:&mut Option<ProductionLlamaClient>,
+    single_task:bool,
+)->Result<ControlledRefreshActivationV1,String>{
+    use crate::core::{model_provisioning as provisioning,
+        signed_model_registry as registry,
+        idle_provisioning_v1::{Record,Stage},
+        node_control_v1::Operation};
+    let previous=registry::active_or_cached_model_registry_v171()
+        .ok_or("idle_previous_registry_missing")?;
+    let signed=m.run(|_|registry::fetch_signed_model_registry_v171())?;
+    if signed.payload.issued_at_unix<previous.payload.issued_at_unix
+        || !compatible_registry_refresh_v177(&previous.payload.models,
+            &signed.payload.models,&state.models){
+        return Err("idle_existing_definitions_changed".into());
+    }
+    let ram=state.hardware.total_memory_bytes;
+    let payload=model_recommendation_payload_v1(state);
+    let recommendation=m.run(|_|fetch_model_recommendation_v1(
+        "https://api.edgeswarm.io",&payload))?;
+    let (target,package)=provisioning::select_idle_refresh_target_v1(
+        &recommendation,&signed,current,ram)?;
+    let selected=target.selected_model.clone();
+    registry::install_verified_model_registry_v171(signed.clone());
+    let prior_identity=m.run(|_|{
+        let (config,acceleration)=verified_idle_runtime_config_v177(state,current)?;
+        controlled_restart_identity_v1(&config,current,&acceleration,
+            certified_concurrency_for_model_v1(state,current))
+    })?;
+    let needs_cert=!state.models.iter().any(|d|
+        d.selected_model==selected && d.status=="ready"
+        && d.capacity_status==crate::core::capacity::CapacityStatus::Certified
+        && d.certified_concurrency.unwrap_or(0)>0);
+    let (planned,acceleration)=if needs_cert{
+        let config=LlamaProcessConfig::for_model(
+            provisioning::model_root_v1().join(&target.artifacts[0].filename))?;
+        let acceleration=runtime_acceleration_for_config_v1(&config);
+        (config,acceleration)
+    }else{
+        m.run(|_|verified_idle_runtime_config_v177(state,&selected))?
+    };
+    let identity=m.run(|_|controlled_restart_identity_v1(
+        &planned,&selected,&acceleration,0))?;
+    let fresh=m.renew()?;
+    let record=Record{
+        hardware_id:fresh.snapshot.hardware_id.clone(),
+        revision:fresh.snapshot.revision,
+        command_id:fresh.snapshot.command_id.clone().ok_or("idle_command_id_missing")?,
+        target_model:selected.clone(),operation:Operation::RefreshModels,
+        target_identity:identity.clone(),prior_identity:Some(prior_identity),
+        stage:Stage::Started,
+    };
+    journal.append(record.clone())?;
+    m.started()?;
+    m.renew()?;
+    *local=None;
+    if let Some(runtime)=managed.as_mut(){runtime.stop_verified_v1()?;}
+    *managed=None;
+
+    let mut approved=signed;
+    if needs_cert{
+        let package=package.ok_or("idle_new_model_not_recommended")?;
+        let staged=m.run(|cancel|provisioning::stage_idle_model_pack_v1(
+            package,&approved,ram,cancel))?;
+        let fresh=m.run(|_|registry::fetch_signed_model_registry_v171())?;
+        check_refresh_registry_v1(&approved,&fresh,state,&target)?;
+        registry::install_verified_model_registry_v171(fresh.clone());
+        let installed=m.run(|cancel|provisioning::publish_idle_model_pack_v1(
+            &staged,&fresh,ram,cancel))?;
+        if installed.len()!=1 || std::fs::canonicalize(&installed[0]).ok()
+            !=std::fs::canonicalize(&planned.model_path).ok(){
+            return Err("idle_install_path_mismatch".into());
+        }
+        approved=fresh;
+    }
+    journal.append(record.with_stage(Stage::Verified))?;
+    if needs_cert{
+        let model=planned.model_path.to_str().ok_or("idle_model_path_invalid")?.to_string();
+        let runtime=planned.executable.to_str().ok_or("idle_runtime_path_invalid")?.to_string();
+        m.run(|cancel|crate::core::real_capacity_certification::
+            certify_model_path_guarded_v1(model,runtime,Some(cancel)))?;
+    }
+    let fresh=m.run(|_|registry::fetch_signed_model_registry_v171())?;
+    check_refresh_registry_v1(&approved,&fresh,state,&target)?;
+    registry::install_verified_model_registry_v171(fresh);
+    let (next_state,config,actual_acceleration,slots)=m.run(|_|{
+        let next=NodeState::detect();
+        let (config,acceleration)=verified_idle_runtime_config_v177(&next,&selected)?;
+        if controlled_restart_identity_v1(&config,&selected,&acceleration,0)?!=identity{
+            return Err("idle_certified_runtime_identity_changed".into());
+        }
+        if std::fs::canonicalize(&config.model_path).ok()
+            !=std::fs::canonicalize(&planned.model_path).ok(){
+            return Err("idle_certified_model_path_changed".into());
+        }
+        let slots=certified_concurrency_for_model_v1(&next,&selected);
+        Ok((next,config,acceleration,slots))
+    })?;
+    journal.append(record.with_stage(Stage::Certified))?;
+    let (runtime,local)=m.run(|cancel|{
+        start_checked_idle_runtime_guarded_v1(&config,&actual_acceleration,slots,
+            ||if cancel.load(Ordering::Acquire){
+                Err("idle_activation_cancelled".into())
+            }else{Ok(())})
+    })?;
+    let mut heartbeat=ProductionHeartbeatV1::from_node_state(
+        &next_state,env!("CARGO_PKG_VERSION"),"laptop",&[]);
+    let mut limit=apply_active_model_heartbeat_v1(&mut heartbeat,&next_state,&selected)?;
+    if single_task{limit=1;}
+    heartbeat.concurrency_limit=limit;
+    heartbeat.runtime_acceleration=actual_acceleration.clone();
+    m.renew()?;
+    journal.append(record.with_stage(Stage::Activated))?;
+    Ok(ControlledRefreshActivationV1{
+        state:next_state,selected,acceleration:actual_acceleration,
+        limit,heartbeat,runtime,local,
+    })
+}
+
 fn prepare_idle_model_migration_v177(
     state: &NodeState,
     current: &str,
@@ -2708,7 +2950,15 @@ fn start_checked_idle_runtime_v177(
     acceleration: &str,
     expected_slots: u16,
 ) -> Result<(ManagedRuntimeV1, ProductionLlamaClient), String> {
-    let runtime = ManagedRuntimeV1::start(Engine::LlamaCpp, config)?;
+    start_checked_idle_runtime_guarded_v1(config,acceleration,expected_slots,||Ok(()))
+}
+
+fn start_checked_idle_runtime_guarded_v1(
+    config:&LlamaProcessConfig,acceleration:&str,expected_slots:u16,
+    mut check:impl FnMut()->Result<(),String>,
+)->Result<(ManagedRuntimeV1,ProductionLlamaClient),String>{
+    let runtime=ManagedRuntimeV1::start_guarded_v1(Engine::LlamaCpp,config,&mut check)?;
+    check()?;
     if runtime.acceleration() != acceleration {
         return Err("model_migration_acceleration_mismatch".into());
     }
@@ -2730,6 +2980,7 @@ fn start_checked_idle_runtime_v177(
         < expected_slots {
         return Err("model_migration_runtime_slots_insufficient".into());
     }
+    check()?;
     Ok((runtime, llama))
 }
 
@@ -3537,13 +3788,56 @@ pub fn run_node_service(
                     active_attempts:0,journal:policy_journal.as_ref(),
                 });
 
+                if plan==Plan::BeginMaintenance(Operation::RefreshModels)
+                    && active_company_runtime_v1.is_none()
+                    && !training_runtime_download_in_flight_v1.load(Ordering::Acquire)
+                    && Instant::now()>=next_control_start_v1{
+                    next_control_start_v1=Instant::now()+Duration::from_secs(30);
+                    let result=(||->Result<ControlledRefreshActivationV1,String>{
+                        let current=active_selected_model.as_deref()
+                            .ok_or("idle_existing_certified_model_required")?;
+                        let expected=fresh.as_ref().ok_or("idle_snapshot_missing")?
+                            .snapshot.clone();
+                        let mut maintenance=ControlledModelMaintenanceV1{
+                            client,store,auth_client:&auth_client,auth:&mut auth,
+                            wallet:&wallet,key:private_key.as_str(),stop:&stop,
+                            expected,held:controlled_held_heartbeat_v1(&base_heartbeat),
+                            http:Client::builder().no_proxy()
+                                .redirect(reqwest::redirect::Policy::none())
+                                .timeout(Duration::from_secs(8)).build()
+                                .map_err(|_|"idle_maintenance_http_client_failed")?,
+                        };
+                        execute_controlled_model_refresh_v1(
+                            &mut maintenance,journal_store,&state,current,
+                            &mut _managed_llama,&mut llama,single_task_mode_v1)
+                    })();
+                    match result{
+                        Ok(activated)=>{
+                            state=activated.state;
+                            active_selected_model=Some(activated.selected);
+                            runtime_acceleration=activated.acceleration;
+                            operational_limit_v1=activated.limit;
+                            active_capability=activated.heartbeat.model_capability.clone();
+                            active_runtime=activated.heartbeat.runtime.clone();
+                            poll_capabilities=activated.heartbeat.capabilities.clone();
+                            base_heartbeat=activated.heartbeat;
+                            _managed_llama=Some(activated.runtime);
+                            llama=Some(activated.local);
+                            println!("SIGNED_MODEL_REFRESH=PASS");
+                        }
+                        Err(_)=>println!("SIGNED_MODEL_REFRESH=DEFERRED_OR_FAILED"),
+                    }
+                    last_control_report_revision_v1=None;
+                    continue;
+                }
+
                 let restart=plan==Plan::BeginMaintenance(Operation::RestartWorker)
                     && active_company_runtime_v1.is_none()
                     && !training_runtime_download_in_flight_v1.load(Ordering::Acquire);
                 let recover_completed=plan==Plan::AwaitVerifiedResume
                     && _managed_llama.is_none()
                     && current_record.is_some_and(|r|r.stage==Stage::Activated
-                        && r.operation==Operation::RestartWorker)
+                        && matches!(r.operation,Operation::RestartWorker|Operation::RefreshModels))
                     && fresh.as_ref().is_some_and(|f|f.maintenance_granted());
                 if (plan==Plan::StartApprovedWorker||restart||recover_completed)
                     && Instant::now()>=next_control_start_v1 {
@@ -3567,8 +3861,20 @@ pub fn run_node_service(
                         let (config,acceleration)=verified_idle_runtime_config_v177(&next_state,&selected)?;
                         let slots=certified_concurrency_for_model_v1(&next_state,&selected);
                         let expected=&fresh.as_ref().ok_or("control_snapshot_missing")?.snapshot;
+                        let refresh_recovery=recover_completed
+                            && current_record.is_some_and(|r|r.operation==Operation::RefreshModels);
+                        if refresh_recovery{
+                            let registry=crate::core::signed_model_registry::active_or_cached_model_registry_v171()
+                                .ok_or("idle_recovery_registry_missing")?;
+                            if !registry.payload.models.iter().any(|d|d.selected_model==selected
+                                && crate::core::model_provisioning::idle_text_definition_allowed_v1(
+                                    d,&registry,next_state.hardware.total_memory_bytes)){
+                                return Err("idle_recovery_model_no_longer_approved".into());
+                            }
+                        }
                         let identity=if restart||recover_completed{
-                            Some(controlled_restart_identity_v1(&config,&selected,&acceleration,slots)?)
+                            Some(controlled_restart_identity_v1(&config,&selected,&acceleration,
+                                if refresh_recovery{0}else{slots})?)
                         }else{None};
                         if restart||recover_completed{
                             send_heartbeat(&http,&auth_client,&mut auth,
@@ -5599,5 +5905,42 @@ mod answer_first_handoff_tests_v1 {
 
         task.execution_contract.as_mut().unwrap().progress_reporting = Some(false);
         assert!(!eligible(&task));
+    }
+}
+
+#[cfg(test)]
+mod controlled_maintenance_monitor_tests_v1{
+    use super::*;
+
+    #[test]
+    fn revoked_grant_cancels_and_joins_owned_worker(){
+        let joined=Arc::new(AtomicBool::new(false));
+        let worker_joined=joined.clone();
+        let mut renewals=0;
+        let result=monitor_maintenance_job_v1(
+            Duration::from_millis(5),
+            ||true,
+            ||{
+                renewals+=1;
+                if renewals==1{Ok(())}
+                else{Err("fixture_grant_revoked".into())}
+            },
+            move |cancel|{
+                while !cancel.load(Ordering::Acquire){
+                    thread::sleep(Duration::from_millis(2));
+                }
+                worker_joined.store(true,Ordering::Release);
+                Ok(())
+            });
+        assert_eq!(result.unwrap_err(),"fixture_grant_revoked");
+        assert!(joined.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn local_stop_prevents_maintenance_start(){
+        let result=monitor_maintenance_job_v1(
+            Duration::from_secs(1),||false,||Ok(()),
+            |_|Ok(1u32));
+        assert_eq!(result.unwrap_err(),"maintenance_local_stop");
     }
 }

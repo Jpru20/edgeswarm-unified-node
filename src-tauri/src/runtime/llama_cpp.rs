@@ -14,6 +14,7 @@ use crate::core::{
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
+use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
 
 #[derive(Debug)]
 pub struct LlamaTaskExecution {
@@ -40,6 +41,7 @@ pub struct LlamaCppHttpExecutor {
     client: Client,
     base_url: String,
     certification_selected_model: Option<String>,
+    cancel_v1:Option<Arc<AtomicBool>>,
 }
 
 fn model_spec_for_workload(
@@ -135,6 +137,7 @@ impl LlamaCppHttpExecutor {
             client,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             certification_selected_model: None,
+            cancel_v1:None,
         })
     }
 
@@ -157,6 +160,17 @@ impl LlamaCppHttpExecutor {
         Ok(executor)
     }
 
+    pub(crate) fn set_cancel_v1(&mut self,cancel:Option<Arc<AtomicBool>>){
+        self.cancel_v1=cancel;
+    }
+
+    fn check_cancel_v1(&self)->Result<(),String>{
+        if self.cancel_v1.as_ref().is_some_and(|c|c.load(Ordering::Acquire)){
+            return Err("capacity_certification_cancelled".into());
+        }
+        Ok(())
+    }
+
     fn execute_attempt(
         &self,
         system_text: &str,
@@ -164,6 +178,7 @@ impl LlamaCppHttpExecutor {
         generation: &GenerationSettings,
         max_tokens: u32,
     ) -> Result<LlamaAttempt, String> {
+        self.check_cancel_v1()?;
         let mut body = json!({
             "model": "local-model",
             "messages": [
@@ -217,6 +232,7 @@ impl LlamaCppHttpExecutor {
             .text()
             .map_err(|e| format!("llama_response_read_failed:{e}"))?;
 
+        self.check_cancel_v1()?;
         let attempt_wall_time_ms = started.elapsed().as_millis() as u64;
 
         if !status.is_success() {
@@ -300,6 +316,7 @@ impl LlamaCppHttpExecutor {
         &self,
         workload: &CertificationWorkload,
     ) -> Result<LlamaTaskExecution, String> {
+        self.check_cancel_v1()?;
         let compiled = compile_certification_prompt(workload)?;
 
         let spec = model_spec_for_workload(workload, self.certification_selected_model.as_deref())?;
@@ -404,6 +421,7 @@ impl CertificationExecutor for LlamaCppHttpExecutor {
         let mut task_results = Vec::with_capacity(workloads.len());
 
         for chunk in workloads.chunks(concurrency as usize) {
+            self.check_cancel_v1()?;
             let completed_before_chunk = task_results.len();
             let total_workloads = workloads.len();
 

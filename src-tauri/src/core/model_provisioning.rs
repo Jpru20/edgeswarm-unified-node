@@ -826,6 +826,58 @@ fn bind_idle_pack_v1(
     Ok(())
 }
 
+pub(crate) fn idle_text_definition_allowed_v1(
+    d:&crate::core::signed_model_registry::SignedModelDefinitionV1,
+    registry:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
+    ram:u64,
+)->bool{
+    d.runtime=="llama.cpp" && !d.experimental
+        && d.vision_capability.is_none() && d.selected_model!="lfm3:1.7b"
+        && d.capability.starts_with("Neural-Inference")
+        && ram>=u64::from(d.min_ram_gb)*1024*1024*1024
+        && d.artifacts.len()==1 && d.artifacts[0].artifact_role=="model"
+        && !(cfg!(target_os="windows") && registry.payload.windows_model_retirements_v177
+            .iter().any(|r|r.artifact_sha256.eq_ignore_ascii_case(&d.artifacts[0].sha256)))
+        && !(cfg!(target_os="macos") && registry.payload.macos_model_retirements_v177
+            .iter().any(|r|r.artifact_sha256.eq_ignore_ascii_case(&d.artifacts[0].sha256)))
+}
+
+pub(crate) fn select_idle_refresh_target_v1(
+    rec:&ModelRecommendationV1,
+    registry:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
+    current:&str,ram:u64,
+)->Result<(crate::core::signed_model_registry::SignedModelDefinitionV1,
+    Option<ModelRecommendationV1>),String>{
+    let mut selected=registry.payload.models.iter().find(|d|
+        d.selected_model==current && idle_text_definition_allowed_v1(d,registry,ram))
+        .ok_or("idle_current_model_not_approved")?;
+    let mut package=None;
+    if rec.should_download && !rec.download_blocked && rec.runtime=="llama.cpp"{
+        for d in &registry.payload.models{
+            if !idle_text_definition_allowed_v1(d,registry,ram){continue;}
+            if (std::cmp::Reverse(d.tier),d.priority,&d.selected_model)
+                >=(std::cmp::Reverse(selected.tier),selected.priority,&selected.selected_model){
+                continue;
+            }
+            let a=&d.artifacts[0];
+            let matches=rec.files.iter().filter(|f|
+                f.filename==a.filename && f.artifact_role=="model"
+                && f.sha256.eq_ignore_ascii_case(&a.sha256)
+                && f.model_id.as_ref().map_or(true,|id|
+                    id==&d.selected_model||id==&d.artifact_id)).collect::<Vec<_>>();
+            if matches.len()!=1{continue;}
+            let mut candidate=rec.clone();
+            candidate.model_id=d.selected_model.clone();
+            candidate.capability=Some(d.capability.clone());
+            candidate.files=vec![(*matches[0]).clone()];
+            bind_idle_pack_v1(&mut candidate,registry,ram)?;
+            selected=d;
+            package=Some(candidate);
+        }
+    }
+    Ok((selected.clone(),package))
+}
+
 pub(crate) fn stage_idle_model_pack_v1(
     mut recommendation:ModelRecommendationV1,
     registry:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,

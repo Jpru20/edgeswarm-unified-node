@@ -17,8 +17,14 @@ pub enum ManagedRuntimeV1 {
 
 impl ManagedRuntimeV1 {
     pub fn start(engine: Engine, config: &LlamaProcessConfig) -> Result<Self, String> {
+        Self::start_guarded_v1(engine,config,||Ok(()))
+    }
+
+    pub(crate) fn start_guarded_v1(engine:Engine,config:&LlamaProcessConfig,
+        check:impl FnMut()->Result<(),String>)->Result<Self,String>{
+
         match engine {
-            Engine::LlamaCpp => ManagedLlamaProcess::start(config).map(Self::LlamaCpp),
+            Engine::LlamaCpp => ManagedLlamaProcess::start_guarded_v1(config,check).map(Self::LlamaCpp),
             Engine::Zinc | Engine::GizInfer => Err("production_runtime_not_certified".into()),
         }
     }

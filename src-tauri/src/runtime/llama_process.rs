@@ -162,6 +162,13 @@ fn ensure_managed_endpoint_available_v1(
 
 impl ManagedLlamaProcess {
     pub fn start(config: &LlamaProcessConfig) -> Result<Self, String> {
+        Self::start_guarded_v1(config, || Ok(()))
+    }
+
+    pub(crate) fn start_guarded_v1(config:&LlamaProcessConfig,
+        mut check:impl FnMut()->Result<(),String>)->Result<Self,String>{
+        check()?;
+
         validate_config(config)?;
 
         ensure_managed_endpoint_available_v1(
@@ -239,6 +246,7 @@ impl ManagedLlamaProcess {
             command.creation_flags(CREATE_NO_WINDOW);
         }
 
+        check()?;
         let child = command
             .spawn()
             .map_err(|e| format!("llama_server_spawn_failed:{e}"))?;
@@ -250,7 +258,7 @@ impl ManagedLlamaProcess {
             acceleration: runtime_acceleration_for_config_v1(config),
         };
 
-        if let Err(error) = managed.wait_until_ready(config.startup_timeout) {
+        if let Err(error) = managed.wait_until_ready(config.startup_timeout,&mut check) {
             managed.stop();
             return Err(error);
         }
@@ -298,7 +306,7 @@ impl ManagedLlamaProcess {
         }
     }
 
-    fn wait_until_ready(&mut self, timeout: Duration) -> Result<(), String> {
+    fn wait_until_ready(&mut self, timeout: Duration, check:&mut impl FnMut()->Result<(),String>) -> Result<(), String> {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(3))
@@ -310,6 +318,7 @@ impl ManagedLlamaProcess {
         let health_url = format!("{}/health", self.base_url);
 
         while Instant::now() < deadline {
+            check()?;
             if let Ok(Some(status)) = self.child.try_wait() {
                 return Err(format!("llama_server_exited_before_ready:{status}"));
             }
@@ -328,6 +337,7 @@ impl ManagedLlamaProcess {
                         .unwrap_or(true);
 
                     if healthy {
+                        check()?;
                         return Ok(());
                     }
                 }
