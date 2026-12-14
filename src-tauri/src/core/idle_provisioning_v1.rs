@@ -56,11 +56,17 @@ pub struct Record{
     pub operation:super::node_control_v1::Operation,
     pub target_model:String,
     pub prior_identity:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub activation_identity:Option<String>,
     pub stage:Stage,
 }
 impl Record {
     pub fn with_stage(&self,stage:Stage)->Self {
         Self{stage,..self.clone()}
+    }
+
+    pub fn activated(&self,identity:String)->Self{
+        Self{stage:Stage::Activated,activation_identity:Some(identity),..self.clone()}
     }
 
     pub fn incomplete(&self)->bool {
@@ -93,6 +99,8 @@ fn valid(r:&Record)->bool{
         &&r.operation!=super::node_control_v1::Operation::None
         &&!r.target_model.is_empty()&&r.target_model.len()<=128
         &&r.target_model.bytes().all(|b|b.is_ascii_alphanumeric()||b"._:/-".contains(&b))
+        &&r.activation_identity.as_deref().map_or(true,|s|
+            r.stage==Stage::Activated&&hex(s,64))
         &&hex(&r.target_identity,64)&&r.prior_identity.as_deref().map_or(true,|s|hex(s,64))
 }
 fn same_command(a:&Record,b:&Record)->bool{
@@ -166,6 +174,9 @@ impl JournalStore{
         Ok(prev)
     }
     pub fn append(&self,r:Record)->Result<(),String>{
+        if r.stage==Stage::Activated&&r.activation_identity.is_none(){
+            return Err("maintenance_activation_identity_required".into());
+        }
         if !valid(&r)||r.hardware_id!=self.hardware_id{return Err("journal_identity_invalid".into());}
         match self.latest()?{
             Some(old) if old==r=>return Ok(()),
@@ -208,7 +219,7 @@ mod tests{
         assert_eq!(decide(true,true,true,0,true,500,50,Some(&c),true),Work::RollbackApproved);
     }
     fn record()->Record{Record{hardware_id:"a".repeat(64),revision:4,command_id:"b".repeat(32),
-        operation:crate::core::node_control_v1::Operation::RestartWorker,target_model:"qwen2.5:7b".into(),target_identity:"c".repeat(64),prior_identity:Some("d".repeat(64)),stage:Stage::Started}}
+        operation:crate::core::node_control_v1::Operation::RestartWorker,target_model:"qwen2.5:7b".into(),target_identity:"c".repeat(64),prior_identity:Some("d".repeat(64)),activation_identity:None,stage:Stage::Started}}
     #[test]fn durable_restart_never_replays_as_new_work(){
         use crate::core::node_control_v1::{self,Mode,Operation,Phase,Plan,Inputs,LocalIntent,Worker,Snapshot};
         let r=record();
@@ -244,9 +255,15 @@ mod tests{
         {
             let j=JournalStore::open(&dir,&r.hardware_id).unwrap();
             assert_eq!(j.latest().unwrap(),Some(r.clone()));
-            for stage in [Stage::Verified,Stage::Certified,Stage::Activated]{
+            for stage in [Stage::Verified,Stage::Certified]{
                 j.append(Record{stage,..r.clone()}).unwrap();
             }
+            assert!(j.append(r.with_stage(Stage::Activated)).is_err());
+            let activated=r.activated("e".repeat(64));
+            j.append(activated.clone()).unwrap();
+            assert_eq!(j.latest().unwrap(),Some(activated.clone()));
+            j.append(activated).unwrap();
+            assert!(j.append(r.activated("f".repeat(64))).is_err());
             assert!(j.append(r.clone()).is_err());
             let file=dir.join(JournalStore::filename(&Record{stage:Stage::Activated,..r.clone()}));
             fs::write(file,b"corrupt").unwrap();

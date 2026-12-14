@@ -2757,6 +2757,34 @@ fn controlled_restart_identity_v1(
     Ok(crate::core::node_control_wire_v1::digest(&raw))
 }
 
+fn controlled_activated_identity_v1(
+    state:&NodeState,selected:&str,config:&LlamaProcessConfig,
+    acceleration:&str,slots:u16,base:&str,
+)->Result<String,String>{
+    let model=state.models.iter().find(|m|m.selected_model==selected
+        &&m.capacity_status==crate::core::capacity::CapacityStatus::Certified)
+        .ok_or("activation_certificate_missing")?;
+    let layout=crate::runtime::context_planner_v1::probe_slot_layout_v1(
+        base,&config.model_path)?;
+    if layout.len()<usize::from(slots){
+        return Err("activation_slot_capacity_changed".into());
+    }
+    if let Some(fit)=model.native_fit_v1.as_ref(){
+        if !fit.valid(slots)||fit.slots!=layout{
+            return Err("activation_fitted_layout_changed".into());
+        }
+    }
+    let identity=json!({
+        "hardwareId":state.hardware_identity.hardware_id,
+        "runtimeIdentity":controlled_restart_identity_v1(
+            config,selected,acceleration,slots)?,
+        "fittedCertificate":model.native_fit_v1.as_ref(),
+        "slotLayout":layout
+    });
+    let raw=serde_json::to_vec(&identity).map_err(|_|"activation_identity_encode")?;
+    Ok(crate::core::node_control_wire_v1::digest(&raw))
+}
+
 fn check_refresh_registry_v1(
     previous:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
     fresh:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
@@ -2843,6 +2871,7 @@ fn execute_controlled_model_refresh_v1(
         command_id:fresh.snapshot.command_id.clone().ok_or("idle_command_id_missing")?,
         target_model:selected.clone(),operation:Operation::RefreshModels,
         target_identity:identity.clone(),prior_identity:Some(prior_identity),
+        activation_identity:None,
         stage:Stage::Started,
     };
     journal.append(record.clone())?;
@@ -2906,7 +2935,11 @@ fn execute_controlled_model_refresh_v1(
     heartbeat.concurrency_limit=limit;
     heartbeat.runtime_acceleration=actual_acceleration.clone();
     m.renew()?;
-    journal.append(record.with_stage(Stage::Activated))?;
+    let base=runtime.base_url().to_string();
+    let activation_identity=m.run(|_|controlled_activated_identity_v1(
+        &next_state,&selected,&config,&actual_acceleration,slots,&base))?;
+    m.renew()?;
+    journal.append(record.activated(activation_identity))?;
     Ok(ControlledRefreshActivationV1{
         state:next_state,selected,acceleration:actual_acceleration,
         limit,heartbeat,runtime,local,
@@ -3950,7 +3983,8 @@ pub fn run_node_service(
                                     target_model:selected.clone(),operation:Operation::RestartWorker,
                                     target_identity:identity.clone(),
                                     prior_identity:if _managed_llama.is_some(){Some(identity)}else{None},
-                                    stage:Stage::Started,
+                                    activation_identity:None,
+        stage:Stage::Started,
                                 };
                                 let model=base_heartbeat.model_id.as_deref().ok_or("maintenance_model_missing")?;
                                 let sha=base_heartbeat.metadata.runtime_sha256.as_deref()
@@ -3998,8 +4032,16 @@ pub fn run_node_service(
                             if !after.maintenance_granted(){
                                 return Err("maintenance_grant_changed".into());
                             }
+                            let activation_identity=controlled_activated_identity_v1(
+                                &next_state,&selected,&config,&acceleration,slots,
+                                runtime.base_url())?;
+                            if recover_completed && current_record
+                                .and_then(|r|r.activation_identity.as_deref())
+                                !=Some(activation_identity.as_str()){
+                                return Err("maintenance_activated_profile_changed".into());
+                            }
                             if let Some(record)=command_record.as_ref(){
-                                journal_store.append(record.with_stage(Stage::Activated))?;
+                                journal_store.append(record.activated(activation_identity))?;
                             }
                         }else{
                             send_heartbeat(&http,&auth_client,&mut auth,&heartbeat)?;
@@ -4040,6 +4082,7 @@ pub fn run_node_service(
                 }else{
                     let was_owned=_managed_llama.is_some();
                     let completed=current_record.is_some_and(|r|r.stage==Stage::Activated
+                        && r.activation_identity.is_some()
                         && active_selected_model.as_deref()==Some(r.target_model.as_str()));
                     let failed=current_record.is_some_and(|r|
                         matches!(r.stage,Stage::Failed|Stage::RolledBack));

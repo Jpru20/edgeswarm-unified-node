@@ -4,37 +4,17 @@ on:
     branches:
       - feature/multi-runtime-v1-20261211
     paths:
-      - 'src-tauri/src/runtime/**'
-      - 'src-tauri/src/bin/swarm_runtime_probe.rs'
-      - 'src-tauri/src/core/node_control_wire_v1.rs'
-      - 'src-tauri/src/core/node_control_v1.rs'
-      - 'src-tauri/src/core/node_control_client_v1.rs'
-      - 'src-tauri/src/core/attempt_cancellation_v1.rs'
-      - 'src-tauri/src/core/idle_provisioning_v1.rs'
-      - 'src-tauri/src/core/mod.rs'
-      - 'src-tauri/src/core/production_task_http.rs'
-      - 'src-tauri/src/core/controlled_attempt_transport_v1.rs'
-      - 'src-tauri/src/core/controlled_execution_v1.rs'
-      - 'src-tauri/src/core/controlled_runtime_http_v1.rs'
-      - 'src-tauri/src/core/cancel_directive_v1.rs'
-      - 'src-tauri/src/core/controlled_result_outbox_v1.rs'
-      - 'src-tauri/src/core/controlled_crash_probe_v1.rs'
-      - 'src-tauri/Cargo.lock'
-      - 'src-tauri/src/core/task_client.rs'
-      - 'src-tauri/src/core/production_inference.rs'
-      - 'src-tauri/src/core/dynamic_funding_v176.rs'
-      - 'src-tauri/src/core/macos_model_retirement_v177.rs'
-      - 'src-tauri/src/core/signed_model_registry.rs'
-      - 'src-tauri/src/core/model_provisioning.rs'
-      - 'src-tauri/src/core/node_service.rs'
-      - 'src-tauri/Cargo.toml'
+      - 'src-tauri/**'
+      - 'src/**'
+      - 'package.json'
+      - 'package-lock.json'
       - '.github/workflows/multi-runtime-native-v1.yml'
 permissions:
   contents: read
 jobs:
   native:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -50,9 +30,9 @@ jobs:
       - name: Check production headless build without development tools
         working-directory: src-tauri
         run: cargo check --locked --no-default-features --features release-helper-common --bin edgeswarm-node-headless
-      - name: Check production headless build without development tools
+      - name: Check capacity certification helpers
         working-directory: src-tauri
-        run: cargo check --locked --no-default-features --features release-helper-common --bin edgeswarm-node-headless
+        run: cargo check --locked --no-default-features --features dev-tools --bin persist_capacity_certificate --bin real_capacity_certificate
       - name: Build development probe (no desktop release)
         working-directory: src-tauri
         run: cargo build --locked --no-default-features --features dev-tools --bin swarm-runtime-probe
@@ -83,6 +63,26 @@ jobs:
           cargo test --locked --no-default-features --features dev-tools --lib signed_model_registry -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib model_provisioning -- --nocapture
           cargo test --locked --no-default-features --features dev-tools --lib model_retirement_v177 -- --nocapture
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build unified desktop frontend
+        run: npm ci && npm run build
+      - name: Check actual Tauri desktop application
+        working-directory: src-tauri
+        run: cargo check --locked --bin edgeswarm-unified-node
+      - name: Check Windows release helpers
+        if: runner.os == 'Windows'
+        working-directory: src-tauri
+        run: cargo check --locked --no-default-features --features release-helper-windows --bin edgeswarm-node-supervisor --bin edgeswarm-updater-runner
+      - name: Check macOS release helpers
+        if: runner.os == 'macOS'
+        working-directory: src-tauri
+        run: cargo check --locked --no-default-features --features release-helper-macos --bin edgeswarm-node-supervisor-macos --bin edgeswarm-credential-broker-macos
+      - name: Check Linux release helpers
+        if: runner.os == 'Linux'
+        working-directory: src-tauri
+        run: cargo check --locked --no-default-features --features release-helper-common --bin edgeswarm-linux-update-verify --bin edgeswarm-node-setup
       - name: Fingerprint the Linux development artifact
         if: runner.os == 'Linux'
         working-directory: src-tauri/target/debug
