@@ -4093,11 +4093,8 @@ pub fn run_node_service(
                         matches!(r.stage,Stage::Failed|Stage::RolledBack));
                     let no_operation=fresh.as_ref().is_some_and(|f|
                         f.snapshot.operation==Operation::None);
-                    let pending_drain=fresh.as_ref().is_some_and(|f|
-                        f.snapshot.mode==Mode::Draining)
-                        && matches!(plan,Plan::BeginMaintenance(_)|Plan::AwaitMaintenanceGrant);
-                    let warm=!failed && ((plan==Plan::AwaitVerifiedResume
-                        && (completed||no_operation))||pending_drain)
+                    let warm=!failed && plan==Plan::AwaitVerifiedResume
+                        && completed
                         && fresh.as_ref().is_some_and(|f|f.fresh())
                         && controlled_local_running_v1(&stop)
                         && _managed_llama.is_some()
@@ -5439,7 +5436,7 @@ pub fn run_node_service(
                 &active_snapshot_v1,
             )?;
 
-            if control_session_v1.is_some() || stop.load(Ordering::Acquire)
+            if stop.load(Ordering::Acquire)
                 || single_task_mode_v1
                 || !queued_claimed_tasks_v1.is_empty()
                 || active_worker_ids_v1.is_empty()
@@ -5456,6 +5453,20 @@ pub fn run_node_service(
             if free_slots_v1 == 0 {
                 continue;
             }
+
+            let refill_before_v1=if let Some((client,store))=control_session_v1.as_ref(){
+                use crate::core::node_control_v1::{LocalIntent,Mode};
+                if !controlled_local_running_v1(&stop){continue;}
+                match client.poll(store,&public_wallet.wallet_address.to_ascii_lowercase(),
+                    private_key.as_str(),&auth.access_token,LocalIntent::Running){
+                    Ok(f) if f.fresh() && f.snapshot.mode==Mode::Active
+                        && controlled_local_running_v1(&stop)=>Some(f.snapshot),
+                    _=>{
+                        println!("CONTROLLED_REFILL=HELD");
+                        continue;
+                    }
+                }
+            }else{None};
 
             let refill_poll_v1 =
                 match poll_once_with_limit_worker_v1(
@@ -5491,9 +5502,31 @@ pub fn run_node_service(
                 continue;
             }
 
-            for refill_task_v1 in
-                tasks_from_poll_v1(refill_poll_v1)
-            {
+            let refill_tasks_v1=tasks_from_poll_v1(refill_poll_v1);
+            if let Some((client,store))=control_session_v1.as_ref(){
+                if refill_tasks_v1.is_empty(){continue;}
+                let admitted=(||->Result<(),String>{
+                    use crate::core::node_control_v1::LocalIntent;
+                    let before=refill_before_v1.as_ref()
+                        .ok_or("controlled_refill_snapshot_missing")?;
+                    let after=client.poll(store,&public_wallet.wallet_address.to_ascii_lowercase(),
+                        private_key.as_str(),&auth.access_token,LocalIntent::Running)?;
+                    if !after.fresh()||!controlled_local_running_v1(&stop){
+                        return Err("controlled_refill_authorization_expired".into());
+                    }
+                    crate::core::controlled_execution_v1::validate_refill_batch_v1(
+                        &refill_tasks_v1,&hardware,active_selected_model.as_deref(),
+                        active_capability.as_deref(),before,&after.snapshot,
+                        &active_worker_ids_v1,free_slots_v1 as u16)
+                })();
+                if let Err(error)=admitted{
+                    println!("CONTROLLED_REFILL=HELD reason={error}");
+                    continue;
+                }
+                println!("CONTROLLED_REFILL_ADMISSION=PASS");
+            }
+
+            for refill_task_v1 in refill_tasks_v1 {
                 if reject_invalid_task_admission_v171(
                     &http,
                     &auth_client,

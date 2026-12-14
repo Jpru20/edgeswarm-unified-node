@@ -171,9 +171,6 @@ pub fn decide(i: Inputs<'_>) -> Plan {
         Mode::Draining | Mode::Suspended => {
             if i.active_attempts > 0 { return Plan::DrainExisting; }
             if s.operation == Operation::None {
-                if s.mode == Mode::Draining && i.worker == Worker::ApprovedReady {
-                    return Plan::AwaitVerifiedResume;
-                }
                 return stop;
             }
             if i.journal.map_or(false, |j| j.revision == s.revision) {
@@ -256,7 +253,7 @@ mod tests {
         let s=snap(3,0,Mode::Draining,Operation::None);
         let mut i=input(&s); i.active_attempts=2;
         assert_eq!(decide(i),Plan::DrainExisting);
-        assert_eq!(decide(input(&s)),Plan::AwaitVerifiedResume);
+        assert_eq!(decide(input(&s)),Plan::StopOwnedWorker);
         assert!(!decide(input(&s)).allows_new_work());
     }
     #[test]

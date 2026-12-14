@@ -64,6 +64,24 @@ pub(crate) fn validate_dispatch_batch_v1(
     Ok(())
 }
 
+pub(crate) fn validate_refill_batch_v1(
+    tasks:&[TaskEnvelope],hardware:&str,
+    model:Option<&str>,capability:Option<&str>,
+    before:&super::node_control_v1::Snapshot,
+    after:&super::node_control_v1::Snapshot,
+    active_ids:&[String],free_slots:u16,
+)->Result<(),String>{
+    if before!=after{
+        return Err("controlled_refill_authorization_changed".into());
+    }
+    validate_dispatch_batch_v1(
+        tasks,hardware,model,capability,after,free_slots)?;
+    if tasks.iter().any(|t|active_ids.contains(&t.task_id_text())){
+        return Err("controlled_refill_duplicate_active_task".into());
+    }
+    Ok(())
+}
+
 fn reserve_execution(root:&Path,a:&BoundAssignment)->Result<String,String>{
     if !root.is_absolute(){return Err("controlled_journal_path_invalid".into());}
     let mut builder=fs::DirBuilder::new();builder.recursive(true);
@@ -474,6 +492,30 @@ mod tests{
         let mut v=serde_json::to_value(build_submit_result(t,output,EMAIL,WALLET,&hw(),KEY,10,"qwen2.5:3b","llama.cpp","cpu").unwrap()).unwrap();
         v["payload"]["finish_reason"]=json!("stop");v
     }
+    #[test]fn continuous_refill_requires_unchanged_active_control(){
+        use crate::core::node_control_v1::{Snapshot,Mode,Operation};
+        let active=Snapshot{
+            hardware_id:hw(),revision:1,lease_epoch:0,
+            mode:Mode::Active,operation:Operation::None,
+            command_id:Some("c".repeat(32)),
+        };
+        let t=task(false,LEASE);
+        let check=|after:&Snapshot,ids:&[String],slots:u16|
+            validate_refill_batch_v1(&[t.clone()],&hw(),
+                Some("qwen2.5:3b"),Some("Neural-Inference-3B"),
+                &active,after,ids,slots);
+
+        assert!(check(&active,&["102".into()],1).is_ok());
+        assert!(check(&active,&["101".into()],1).is_err());
+        assert!(check(&active,&[],0).is_err());
+
+        let mut drain=active.clone();
+        drain.mode=Mode::Draining;
+        drain.revision=2;
+        drain.command_id=Some("d".repeat(32));
+        assert!(check(&drain,&[],1).is_err());
+    }
+
     #[test]fn exclusive_dispatch_rejects_legacy_stale_and_duplicate_work(){
         use crate::core::node_control_v1::{Snapshot,Mode,Operation};
         let snapshot=Snapshot{
