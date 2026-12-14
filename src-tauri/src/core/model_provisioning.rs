@@ -7,8 +7,7 @@ use reqwest::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::File;
-use std::io::copy;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::{
     env,
@@ -386,6 +385,37 @@ fn validate_content_range_v1(
     Ok(())
 }
 
+#[derive(Clone,Default)]
+struct DownloadGuardV1(Option<Arc<AtomicBool>>);
+
+impl DownloadGuardV1 {
+    fn controlled(&self)->bool { self.0.is_some() }
+
+    fn check(&self)->Result<(),String>{
+        if self.0.as_ref().is_some_and(|v|v.load(AtomicOrdering::Acquire)){
+            return Err("model_provisioning_cancelled".into());
+        }
+        Ok(())
+    }
+
+    fn hash(&self,path:&Path)->Result<String,String>{
+        crate::core::certificate_match::sha256_file_guarded_v1(
+            path, || self.check())
+    }
+}
+
+fn copy_guarded_v1(input:&mut File,out:&mut File,guard:&DownloadGuardV1)
+    ->Result<(),String>{
+    let mut buffer=vec![0u8;1024*1024];
+    loop{
+        guard.check()?;
+        let n=input.read(&mut buffer).map_err(|e|e.to_string())?;
+        guard.check()?;
+        if n==0{return Ok(());}
+        out.write_all(&buffer[..n]).map_err(|e|e.to_string())?;
+    }
+}
+
 fn download_range_part_v1(
     client: Client,
     artifact: ModelArtifactV1,
@@ -396,28 +426,35 @@ fn download_range_part_v1(
     total: u64,
     session_start: u64,
     started: Instant,
+    guard: DownloadGuardV1,
 ) -> Result<(), String> {
     let expected = end - start + 1;
-    for attempt in 1..=5u64 {
+    let mut attempt=0u64;
+    loop {
+        guard.check()?;
         let existing = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if existing == expected {
             return Ok(());
         }
         if existing > expected {
-            let _ = fs::remove_file(&path);
+            fs::remove_file(&path).map_err(|e|e.to_string())?;
             continue;
         }
         let from = start + existing;
+        let to=if guard.controlled(){
+            end.min(from.saturating_add(8*1024*1024-1))
+        }else{end};
+        let target=to-start+1;
         let result = (|| -> Result<(), String> {
             let mut response = client
                 .get(&artifact.download_url)
-                .header(RANGE, format!("bytes={from}-{end}"))
+                .header(RANGE, format!("bytes={from}-{to}"))
                 .send()
                 .map_err(|e| format!("model_range_request_failed:{e}"))?;
             if response.status() != StatusCode::PARTIAL_CONTENT {
                 return Err(format!("model_range_http_{}", response.status().as_u16()));
             }
-            validate_content_range_v1(&response, from, end, total)?;
+            validate_content_range_v1(&response, from, to, total)?;
             let mut out = OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -425,14 +462,16 @@ fn download_range_part_v1(
                 .map_err(|e| format!("model_range_open_failed:{e}"))?;
             let mut written = existing;
             let mut buffer = vec![0u8; 1024 * 1024];
-            while written < expected {
+            while written < target {
+                guard.check()?;
                 let n = response
                     .read(&mut buffer)
                     .map_err(|e| format!("model_range_read_failed:{e}"))?;
                 if n == 0 {
                     break;
                 }
-                let take = n.min((expected - written) as usize);
+                let take = n.min((target - written) as usize);
+                guard.check()?;
                 out.write_all(&buffer[..take])
                     .map_err(|e| format!("model_range_write_failed:{e}"))?;
                 written += take as u64;
@@ -448,19 +487,23 @@ fn download_range_part_v1(
             }
             out.flush()
                 .map_err(|e| format!("model_range_flush_failed:{e}"))?;
-            if written != expected {
+            if written != target {
                 return Err("model_range_incomplete".into());
             }
             Ok(())
         })();
-        if result.is_ok() {
-            return result;
+        guard.check()?;
+        if result.is_ok(){
+            attempt=0;
+            continue;
         }
-        if attempt < 5 {
-            thread::sleep(Duration::from_secs((attempt * 2).min(10)));
+        attempt+=1;
+        if attempt>=5{return Err("model_range_retries_exhausted".into());}
+        for _ in 0..(attempt*20).min(100){
+            guard.check()?;
+            thread::sleep(Duration::from_millis(100));
         }
     }
-    Err("model_range_retries_exhausted".into())
 }
 
 fn assemble_verified_model_v1(
@@ -471,7 +514,9 @@ fn assemble_verified_model_v1(
     total: u64,
     started: Instant,
     session_start: u64,
+    guard: &DownloadGuardV1,
 ) -> Result<PathBuf, String> {
+    guard.check()?;
     let final_path = root.join(&artifact.filename);
     let assembly = root.join(format!("{}.download.assembled", artifact.filename));
     let _ = fs::remove_file(&assembly);
@@ -479,11 +524,11 @@ fn assemble_verified_model_v1(
         File::create(&assembly).map_err(|e| format!("model_assembly_create_failed:{e}"))?;
     if prefix.is_file() {
         let mut input = File::open(prefix).map_err(|e| format!("model_prefix_open_failed:{e}"))?;
-        copy(&mut input, &mut out).map_err(|e| format!("model_prefix_copy_failed:{e}"))?;
+        copy_guarded_v1(&mut input, &mut out, guard).map_err(|e| format!("model_prefix_copy_failed:{e}"))?;
     }
     for part in parts {
         let mut input = File::open(part).map_err(|e| format!("model_part_open_failed:{e}"))?;
-        copy(&mut input, &mut out).map_err(|e| format!("model_part_copy_failed:{e}"))?;
+        copy_guarded_v1(&mut input, &mut out, guard).map_err(|e| format!("model_part_copy_failed:{e}"))?;
     }
     out.flush()
         .map_err(|e| format!("model_assembly_flush_failed:{e}"))?;
@@ -498,7 +543,11 @@ fn assemble_verified_model_v1(
         session_start,
         "verifying",
     );
-    let actual = sha256_file(&assembly)?;
+    if guard.controlled(){
+        out.sync_all().map_err(|e|e.to_string())?;
+    }
+    drop(out);
+    let actual = guard.hash(&assembly)?;
     if !actual.eq_ignore_ascii_case(&artifact.sha256) {
         set_model_download_stage_v1("error");
         let _ = fs::remove_file(&assembly);
@@ -513,7 +562,15 @@ fn assemble_verified_model_v1(
             artifact.sha256, actual
         ));
     }
-    fs::rename(&assembly, &final_path).map_err(|e| format!("model_atomic_install_failed:{e}"))?;
+    guard.check()?;
+    if guard.controlled(){
+        fs::hard_link(&assembly,&final_path)
+            .map_err(|_|"model_no_replace_install_failed")?;
+        fs::remove_file(&assembly).map_err(|e|e.to_string())?;
+    }else{
+        fs::rename(&assembly,&final_path)
+            .map_err(|e|format!("model_atomic_install_failed:{e}"))?;
+    }
     let _ = fs::remove_file(prefix);
     for part in parts {
         let _ = fs::remove_file(part);
@@ -533,9 +590,18 @@ fn download_artifact_v1(
     client: &Client,
     root: &Path,
     artifact: &ModelArtifactV1,
+    guard: &DownloadGuardV1,
 ) -> Result<PathBuf, String> {
+    guard.check()?;
     fs::create_dir_all(root).map_err(|e| format!("model_directory_failed:{e}"))?;
-    if verify_model_artifact_v1(root, artifact) {
+    if guard.controlled(){
+        if let Some(hash)=idle_file_hash_v1(&root.join(&artifact.filename),guard)?{
+            if hash.eq_ignore_ascii_case(&artifact.sha256){
+                return Ok(root.join(&artifact.filename));
+            }
+            return Err("staged_artifact_identity_conflict".into());
+        }
+    }else if verify_model_artifact_v1(root, artifact) {
         return Ok(root.join(&artifact.filename));
     }
 
@@ -635,8 +701,9 @@ fn download_artifact_v1(
         let c = client.clone();
         let a = artifact.clone();
         let pr = progress.clone();
+        let worker_guard=guard.clone();
         handles.push(thread::spawn(move || {
-            download_range_part_v1(c, a, path, start, end, pr, total, session_start, started)
+            download_range_part_v1(c, a, path, start, end, pr, total, session_start, started, worker_guard)
         }));
     }
     let mut failure = None;
@@ -650,6 +717,7 @@ fn download_artifact_v1(
     }
     if let Some(error) = failure { return Err(error); }
 
+    guard.check()?;
     let ordered = parts.into_iter().map(|(p, _, _)| p).collect::<Vec<_>>();
     let installed = assemble_verified_model_v1(
         root,
@@ -659,14 +727,15 @@ fn download_artifact_v1(
         total,
         started,
         session_start,
+        guard,
     )?;
     let _ = fs::remove_file(&manifest);
     #[cfg(target_os = "windows")]
-    if newly_managed {
+    if newly_managed && !guard.controlled() {
         crate::core::windows_model_retirement_v177::record_new_download(root, artifact);
     }
     #[cfg(target_os = "macos")]
-    if newly_managed {
+    if newly_managed && !guard.controlled() {
         crate::core::macos_model_retirement_v177::record_new_download(root, artifact);
     }
     Ok(installed)
@@ -697,6 +766,158 @@ pub(crate) fn bind_signed_recommendation_v1(
         file.download_url = matches[0].download_url.clone();
     }
     Ok(())
+}
+
+fn idle_file_hash_v1(path:&Path,guard:&DownloadGuardV1)
+    ->Result<Option<String>,String>{
+    guard.check()?;
+    match fs::symlink_metadata(path){
+        Ok(m) if m.file_type().is_file()=>guard.hash(path).map(Some),
+        Ok(_)=>Err("idle_artifact_not_regular_file".into()),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),
+        Err(e)=>Err(e.to_string()),
+    }
+}
+
+fn idle_stage_dir_v1(path:&Path)->Result<(),String>{
+    match fs::create_dir(path){
+        Ok(())=>{},
+        Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
+        Err(e)=>return Err(e.to_string()),
+    }
+    if !fs::symlink_metadata(path).map_err(|e|e.to_string())?
+        .file_type().is_dir(){
+        return Err("idle_stage_directory_invalid".into());
+    }
+    Ok(())
+}
+
+pub(crate) struct StagedModelPackV1{
+    root:PathBuf,
+    recommendation:ModelRecommendationV1,
+    paths:Vec<PathBuf>,
+}
+
+fn bind_idle_pack_v1(
+    recommendation:&mut ModelRecommendationV1,
+    registry:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
+    ram:u64,
+)->Result<(),String>{
+    let now=std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map_err(|_|"registry_clock_invalid")?.as_secs();
+    if registry.payload.expires_at_unix<=now{
+        return Err("idle_registry_expired".into());
+    }
+    bind_signed_recommendation_v1(recommendation,&registry.payload.models,ram)?;
+    for artifact in &recommendation.files{
+        let name=&artifact.filename;
+        if !name.to_ascii_lowercase().ends_with(".gguf")
+            || name.starts_with('.')
+            || !name.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)){
+            return Err("idle_artifact_filename_invalid".into());
+        }
+        if (cfg!(target_os="windows") && registry.payload.windows_model_retirements_v177
+            .iter().any(|r|r.artifact_sha256.eq_ignore_ascii_case(&artifact.sha256)))
+            || (cfg!(target_os="macos") && registry.payload.macos_model_retirements_v177
+            .iter().any(|r|r.artifact_sha256.eq_ignore_ascii_case(&artifact.sha256))){
+            return Err("idle_artifact_retired".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn stage_idle_model_pack_v1(
+    mut recommendation:ModelRecommendationV1,
+    registry:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
+    ram:u64,cancel:Arc<AtomicBool>,
+)->Result<StagedModelPackV1,String>{
+    let guard=DownloadGuardV1(Some(cancel));
+    guard.check()?;
+    bind_idle_pack_v1(&mut recommendation,registry,ram)?;
+    let root=model_root_v1();
+    fs::create_dir_all(&root).map_err(|e|e.to_string())?;
+    let root=fs::canonicalize(root).map_err(|e|e.to_string())?;
+    let staging=root.join("_downloads");
+    idle_stage_dir_v1(&staging)?;
+    let http=Client::builder().https_only(true)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build().map_err(|e|e.to_string())?;
+    let mut paths=Vec::new();
+    for artifact in &recommendation.files{
+        guard.check()?;
+        let existing=root.join(&artifact.filename);
+        if let Some(hash)=idle_file_hash_v1(&existing,&guard)?{
+            if !hash.eq_ignore_ascii_case(&artifact.sha256){
+                return Err("idle_existing_model_conflict".into());
+            }
+            paths.push(existing);
+            continue;
+        }
+        if !recommendation.should_download{
+            return Err("idle_download_not_authorized".into());
+        }
+        let dir=staging.join(artifact.sha256.to_ascii_lowercase());
+        idle_stage_dir_v1(&dir)?;
+        for entry in fs::read_dir(&dir).map_err(|e|e.to_string())?{
+            if !entry.map_err(|e|e.to_string())?.file_type()
+                .map_err(|e|e.to_string())?.is_file(){
+                return Err("idle_stage_entry_invalid".into());
+            }
+        }
+        paths.push(download_artifact_v1(&http,&dir,artifact,&guard)?);
+    }
+    guard.check()?;
+    Ok(StagedModelPackV1{root,recommendation,paths})
+}
+
+fn publish_idle_file_v1(source:&Path,dest:&Path,sha:&str,
+    guard:&DownloadGuardV1)->Result<bool,String>{
+    if let Some(hash)=idle_file_hash_v1(dest,guard)?{
+        return if hash.eq_ignore_ascii_case(sha){Ok(false)}
+            else{Err("idle_existing_model_conflict".into())};
+    }
+    if !idle_file_hash_v1(source,guard)?.is_some_and(|h|h.eq_ignore_ascii_case(sha)){
+        return Err("idle_staged_artifact_hash_mismatch".into());
+    }
+    guard.check()?;
+    fs::hard_link(source,dest).map_err(|_|"idle_atomic_no_replace_failed")?;
+    Ok(true)
+}
+
+pub(crate) fn publish_idle_model_pack_v1(
+    pack:&StagedModelPackV1,
+    fresh:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
+    ram:u64,cancel:Arc<AtomicBool>,
+)->Result<Vec<PathBuf>,String>{
+    let guard=DownloadGuardV1(Some(cancel));
+    let mut recommendation=pack.recommendation.clone();
+    bind_idle_pack_v1(&mut recommendation,fresh,ram)?;
+    if pack.paths.len()!=recommendation.files.len()
+        || fs::canonicalize(model_root_v1()).map_err(|e|e.to_string())?!=pack.root{
+        return Err("idle_staged_pack_identity_mismatch".into());
+    }
+    let mut installed=Vec::new();
+    for (artifact,source) in recommendation.files.iter().zip(&pack.paths){
+        guard.check()?;
+        let dest=pack.root.join(&artifact.filename);
+        let created=publish_idle_file_v1(source,&dest,&artifact.sha256,&guard)?;
+        #[cfg(target_os="windows")]
+        if created{
+            crate::core::windows_model_retirement_v177::record_new_download(&pack.root,artifact);
+        }
+        #[cfg(target_os="macos")]
+        if created{
+            crate::core::macos_model_retirement_v177::record_new_download(&pack.root,artifact);
+        }
+        let _=created;
+        if source!=&dest && source.exists(){
+            fs::remove_file(source).map_err(|e|e.to_string())?;
+        }
+        installed.push(dest);
+    }
+    guard.check()?;
+    Ok(installed)
 }
 
 pub fn provision_recommendation_v1(
@@ -734,7 +955,7 @@ pub fn provision_recommendation_v1(
     let mut paths = Vec::new();
 
     for artifact in &recommendation.files {
-        paths.push(download_artifact_v1(&client, &root, artifact)?);
+        paths.push(download_artifact_v1(&client,&root,artifact,&DownloadGuardV1::default())?);
     }
 
     Ok(paths)
@@ -744,6 +965,30 @@ pub fn provision_recommendation_v1(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn controlled_publication_preserves_existing_model(){
+        let root=env::temp_dir().join(format!("swarm-stage-{}",uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let staged=root.join("staged.gguf");
+        let installed=root.join("installed.gguf");
+        fs::write(&staged,b"new model").unwrap();
+        fs::write(&installed,b"old model").unwrap();
+        let cancel=Arc::new(AtomicBool::new(false));
+        let guard=DownloadGuardV1(Some(cancel.clone()));
+        let sha=guard.hash(&staged).unwrap();
+        assert!(publish_idle_file_v1(&staged,&installed,&sha,&guard).is_err());
+        assert_eq!(fs::read(&installed).unwrap(),b"old model");
+        fs::remove_file(&installed).unwrap();
+        cancel.store(true,AtomicOrdering::Release);
+        assert!(publish_idle_file_v1(&staged,&installed,&sha,&guard).is_err());
+        assert!(!installed.exists());
+        cancel.store(false,AtomicOrdering::Release);
+        assert!(publish_idle_file_v1(&staged,&installed,&sha,&guard).unwrap());
+        assert!(!publish_idle_file_v1(&staged,&installed,&sha,&guard).unwrap());
+        assert_eq!(fs::read(&installed).unwrap(),b"new model");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn signed_provisioning_rejects_unapproved_artifacts() {

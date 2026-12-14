@@ -26,6 +26,14 @@ pub struct CertificateMatchContext<'a> {
 }
 
 pub fn sha256_file(path: &Path) -> Result<String, String> {
+    sha256_file_guarded_v1(path, || Ok(()))
+}
+
+pub(crate) fn sha256_file_guarded_v1(
+    path:&Path, mut check:impl FnMut()->Result<(),String>,
+)->Result<String,String>{
+    check()?;
+
     let file = File::open(path)
         .map_err(|e| format!("model_hash_open_failed:{e}"))?;
 
@@ -34,6 +42,7 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
     let mut buffer = vec![0u8; 1024 * 1024];
 
     loop {
+        check()?;
         let count = reader
             .read(&mut buffer)
             .map_err(|e| format!("model_hash_read_failed:{e}"))?;
