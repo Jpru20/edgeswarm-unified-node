@@ -199,6 +199,47 @@ impl SignedControl{
     }
 }
 
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct ControlReport {
+    pub version:String,
+    pub hardware_id:String,
+    pub wallet:String,
+    pub revision:u64,
+    pub command_id:Option<String>,
+    pub local_intent:String,
+    pub outcome:String,
+    pub model_id:String,
+    pub runtime_sha256:String,
+    pub nonce:String,
+    pub issued_at_ms:u64,
+}
+
+impl ControlReport {
+    pub fn message(&self)->Result<String,String>{
+        if self.version!="node-control-report-v1" || !hex(&self.hardware_id,64)
+            || !wallet(&self.wallet) || self.revision>MAX_INT
+            || (self.revision==0 && self.command_id.is_some())
+            || (self.revision>0 && !self.command_id.as_deref().is_some_and(|s|hex(s,32)))
+            || !matches!(self.local_intent.as_str(),"running"|"user_stopped")
+            || !matches!(self.outcome.as_str(),"received"|"started"|"succeeded"|"failed"|"ready")
+            || !safe_id(&self.model_id,128) || !hex(&self.runtime_sha256,64)
+            || !hex(&self.nonce,32) || !(1..=MAX_INT).contains(&self.issued_at_ms){
+            return Err("control_report_invalid".into());
+        }
+        Ok(format!("swarm-node-control-report-v1\\n{}\\n{}\\n{}\\n{}\\n{}\\n{}\\n{}\\n{}\\n{}\\n{}\\n{}",
+            self.version,self.hardware_id,self.wallet,self.revision,
+            self.command_id.as_deref().unwrap_or("-"),self.local_intent,
+            self.outcome,self.model_id,self.runtime_sha256,self.nonce,self.issued_at_ms))
+    }
+    pub fn sign(&self,key:&str)->Result<String,String>{
+        let message=self.message()?;
+        let signature=sign_eip191_message_v1(&message,key)?;
+        signer(&message,&signature,&self.wallet)?;
+        Ok(signature)
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -247,6 +288,19 @@ mod tests{
         assert!(q.verify_poll_response(&"a".repeat(64),&"c".repeat(32),None,100_001,WALLET).is_err());
         assert!(q.verify_poll_response(&"a".repeat(64),&"b".repeat(32),None,130_000,WALLET).is_err());
         assert_eq!(q.verify_saved(&"a".repeat(64),WALLET).unwrap().mode,Mode::Quarantined);
+    }
+    #[test]fn report_matches_backend_canonical_contract(){
+        let mut r=ControlReport{version:"node-control-report-v1".into(),
+            hardware_id:"a".repeat(64),wallet:WALLET.into(),revision:7,
+            command_id:Some("c".repeat(32)),local_intent:"running".into(),
+            outcome:"started".into(),model_id:"qwen2.5:7b".into(),
+            runtime_sha256:"d".repeat(64),nonce:"e".repeat(32),issued_at_ms:100_000};
+        let expected=format!("swarm-node-control-report-v1\\nnode-control-report-v1\\n{}\\n{}\\n7\\n{}\\nrunning\\nstarted\\nqwen2.5:7b\\n{}\\n{}\\n100000",
+            "a".repeat(64),WALLET,"c".repeat(32),"d".repeat(64),"e".repeat(32));
+        assert_eq!(r.message().unwrap(),expected);
+        assert!(signer(&expected,&r.sign(KEY).unwrap(),WALLET).is_ok());
+        r.command_id=None;
+        assert!(r.message().is_err());
     }
     #[test]fn poll_message_is_domain_separated(){
         let p=ControlPoll{version:"node-control-poll-v1".into(),hardware_id:"a".repeat(64),wallet:WALLET.into(),

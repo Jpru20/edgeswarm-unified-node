@@ -3338,6 +3338,16 @@ pub fn run_node_service(
         Instant::now() - Duration::from_secs(120);
     let mut last_controlled_outbox_scan_v1=Instant::now()-Duration::from_secs(30);
     let mut controlled_outbox_cursor_v1=String::new();
+    let control_session_v1 = if crate::core::controlled_execution_v1::enabled() {
+        use crate::core::node_control_client_v1::{ControlClient,ControlStore};
+        let signer=crate::core::controlled_execution_v1::approved_control_signer()
+            .ok_or("controlled_signer_not_approved")?;
+        let root=crate::adapters::app_data_dir().join("node-control-v1");
+        Some((ControlClient::new_https("https://api.edgeswarm.io/","api.edgeswarm.io")?,
+            ControlStore::open(&root,&hardware,signer)?))
+    } else { None };
+    let mut last_control_report_revision_v1:Option<u64>=None;
+
 
     loop {
         if stop.load(Ordering::Acquire)
@@ -3408,6 +3418,42 @@ pub fn run_node_service(
                     }
                 }
                 return Err(reason_v1);
+            }
+        }
+
+        // Signed control is additional authorization, never a replacement
+        // for task leases, release trust or existing execution contracts.
+        if let Some((client,store))=control_session_v1.as_ref(){
+            use crate::core::node_control_v1::{LocalIntent,Mode};
+            if queued_claimed_tasks_v1.is_empty(){
+                let intent=LocalIntent::Running;
+                let fresh=client.poll(store,&public_wallet.wallet_address,
+                    private_key.as_str(),&auth.access_token,intent);
+                match fresh {
+                    Ok(fresh) if fresh.fresh() && fresh.snapshot.mode==Mode::Active=>{},
+                    Ok(fresh)=>{
+                        if last_control_report_revision_v1!=Some(fresh.snapshot.revision)
+                            && !stop.load(Ordering::Acquire){
+                            if let (Some(model),Some(sha))=(base_heartbeat.model_id.as_deref(),
+                                base_heartbeat.metadata.runtime_sha256.as_deref()){
+                                send_heartbeat(&http,&auth_client,&mut auth,&base_heartbeat)?;
+                                if client.report(store,&fresh,&public_wallet.wallet_address,
+                                    private_key.as_str(),&auth.access_token,intent,
+                                    "received",model,sha).is_ok(){
+                                    last_control_report_revision_v1=Some(fresh.snapshot.revision);
+                                }
+                            }
+                        }
+                        println!("CONTROL_DISPATCH_HELD=true");
+                        thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                    Err(_)=>{
+                        println!("CONTROL_DISPATCH_AUTHORIZATION_UNAVAILABLE=true");
+                        thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                }
             }
         }
 

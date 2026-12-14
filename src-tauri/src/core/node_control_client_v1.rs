@@ -3,7 +3,7 @@
 //! node identity; no automatic registration or production scheduling.
 #![allow(dead_code)]
 use super::node_control_v1::{self,LocalIntent,Snapshot};
-use super::node_control_wire_v1::{ControlPoll,SignedControl};
+use super::node_control_wire_v1::{ControlPoll,ControlReport,SignedControl};
 use fs2::FileExt;
 use reqwest::{blocking::Client,redirect::Policy,Url};
 use serde_json::json;
@@ -112,6 +112,41 @@ impl ControlClient{
         if port==0||port==18081{return Err("control_fixture_port_invalid".into());}
         Self::with_url(Url::parse(&format!("http://127.0.0.1:{port}/v1/node/control/poll")).map_err(|_|"control_fixture_url")?)
     }
+    pub fn report(&self,store:&ControlStore,fresh:&FreshControl,
+        wallet:&str,key:&str,bearer:&str,intent:LocalIntent,
+        outcome:&str,model:&str,runtime_sha:&str)->Result<(),String>{
+        if bearer.is_empty() || !fresh.fresh()
+            || store.saved()?.as_ref()!=Some(&fresh.snapshot){
+            return Err("control_report_snapshot_not_current".into());
+        }
+        if outcome=="started" && (intent!=LocalIntent::Running
+            || !fresh.maintenance_granted()){
+            return Err("control_maintenance_grant_required".into());
+        }
+        let report=ControlReport{
+            version:"node-control-report-v1".into(),
+            hardware_id:store.hardware_id.clone(),wallet:wallet.into(),
+            revision:fresh.snapshot.revision,command_id:fresh.snapshot.command_id.clone(),
+            local_intent:match intent{LocalIntent::Running=>"running",
+                LocalIntent::UserStopped=>"user_stopped"}.into(),
+            outcome:outcome.into(),model_id:model.into(),runtime_sha256:runtime_sha.into(),
+            nonce:uuid::Uuid::new_v4().simple().to_string(),issued_at_ms:now_ms()?,
+        };
+        let signature=report.sign(key)?;
+        let url=self.url.join("/v1/node/control/report").map_err(|_|"control_report_url")?;
+        let response=self.http.post(url).bearer_auth(bearer)
+            .json(&json!({"report":report,"signature":signature}))
+            .send().map_err(|_|"control_report_request_failed")?;
+        if !response.status().is_success(){return Err(format!("control_report_http_{}",response.status().as_u16()));}
+        let mut data=Vec::new();
+        response.take((MAX_BODY+1) as u64).read_to_end(&mut data)
+            .map_err(|_|"control_report_read_failed")?;
+        if data.len()>MAX_BODY{return Err("control_report_response_too_large".into());}
+        let ack:serde_json::Value=serde_json::from_slice(&data).map_err(|_|"control_report_ack_invalid")?;
+        validate_report_ack_v1(&ack,fresh.snapshot.revision,outcome)?;
+        if !fresh.fresh(){return Err("control_report_grant_expired".into());}
+        Ok(())
+    }
     pub fn poll(&self,store:&ControlStore,wallet:&str,key:&str,bearer:&str,intent:LocalIntent)
         ->Result<FreshControl,String>{
         if bearer.is_empty(){return Err("control_auth_missing".into());}
@@ -137,6 +172,17 @@ impl ControlClient{
         Ok(FreshControl{snapshot,maintenance_granted:signed.snapshot.maintenance_granted,valid_until})
     }
 }
+fn validate_report_ack_v1(ack:&serde_json::Value,revision:u64,
+    outcome:&str)->Result<(),String>{
+    if ack["ok"].as_bool()!=Some(true)
+        || ack["revision"].as_u64()!=Some(revision)
+        || ack["outcome"].as_str()!=Some(outcome)
+        || ack["duplicate"].as_bool().is_none(){
+        return Err("control_report_ack_mismatch".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -208,6 +254,13 @@ mod tests{
             assert!(store.saved().is_err());
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]fn report_requires_exact_transactional_ack(){
+        let good=json!({"ok":true,"duplicate":false,"revision":7,"outcome":"started"});
+        assert!(validate_report_ack_v1(&good,7,"started").is_ok());
+        assert!(validate_report_ack_v1(&good,8,"started").is_err());
+        assert!(validate_report_ack_v1(&good,7,"succeeded").is_err());
+        assert!(validate_report_ack_v1(&json!({"ok":true}),7,"started").is_err());
     }
     #[test]fn origin_is_not_redirectable_or_task_selected(){
         assert!(ControlClient::new_https("http://api.edgeswarm.io/","api.edgeswarm.io").is_err());
