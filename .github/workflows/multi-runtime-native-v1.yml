@@ -69,7 +69,14 @@ jobs:
       - name: Build unified desktop frontend
         run: npm ci && npm run build
       - name: Check actual Tauri desktop application
+        if: runner.os != 'Windows'
         working-directory: src-tauri
+        run: cargo check --locked --bin edgeswarm-unified-node
+      - name: Check Windows Tauri application without installer payloads
+        if: runner.os == 'Windows'
+        working-directory: src-tauri
+        env:
+          TAURI_CONFIG: '{"bundle":{"resources":[]}}'
         run: cargo check --locked --bin edgeswarm-unified-node
       - name: Check Windows release helpers
         if: runner.os == 'Windows'
