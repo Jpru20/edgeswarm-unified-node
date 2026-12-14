@@ -146,3 +146,43 @@ impl ManagedRuntimeV1 {
         match self { Self::LlamaCpp(r)=>r.observed_exit_v1(), Self::Zinc(r)|Self::GizInfer(r)=>r.observed_exit_v1() }
     }
 }
+
+#[cfg(feature="dev-tools")]
+impl ManagedRuntimeV1{
+    pub fn qualify_verified_lab_v190(
+        inputs:super::multi_runtime_v1::LaunchInputs,sha:&str,
+    )->Result<(),String>{
+        use super::multi_runtime_v1::CandidateModel;
+        use std::sync::atomic::{AtomicBool,Ordering};
+        let engine=match &inputs.model{
+            CandidateModel::Zinc{..}=>Engine::Zinc,
+            CandidateModel::GizInfer{..}=>Engine::GizInfer,
+        };
+        let mut child=candidate::ManagedCandidate::start_verified_lab(inputs,sha)?;
+        child.limits_v190=Some((8192,512));
+        let mut runtime=match engine{
+            Engine::Zinc=>Self::Zinc(child),
+            Engine::GizInfer=>Self::GizInfer(child),
+            _=>return Err("invalid_lab_engine".into()),
+        };
+        let fence=AtomicBool::new(false);
+        crate::core::real_capacity_certification::
+            qualify_owned_engine_v190(&runtime,&fence)?;
+        let client=crate::core::production_inference::
+            ProductionLlamaClient::new_owned_v190(&runtime)?;
+        let mut observed=false;
+        let result=client.execute_customer_controlled_v1(
+            "Write a long explanation of the history of computing.",
+            "Write a long explanation of the history of computing.",
+            Some(512),Some(120_000),
+            &mut |_|{observed=true;fence.store(true,Ordering::Release);},
+            &fence);
+        runtime.stop_verified_v1()?;
+        if !observed||result.is_ok()||runtime.observed_exit_v1()?.is_none(){
+            return Err("engine_lab_cancellation_failed".into());
+        }
+        println!("V190_PHYSICAL_CONTEXT_AND_STREAMING=PASS");
+        println!("V190_OWNED_PROCESS_EXIT_AFTER_CANCEL=PASS");
+        Ok(())
+    }
+}

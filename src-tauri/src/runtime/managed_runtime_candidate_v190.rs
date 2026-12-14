@@ -274,7 +274,12 @@ impl ManagedCandidate {
             },
             CandidateModel::GizInfer{directory}=>{ within(&root,directory,true)?; }
         }
-        let mut plan=multi_runtime_v1::linux_lab_launch(inputs).map_err(str::to_string)?;
+        let port=match &inputs.model{
+            CandidateModel::Zinc{..}=>18083,
+            CandidateModel::GizInfer{..}=>18084,
+        };
+        let mut plan=multi_runtime_v1::linux_candidate_launch_v190(
+            inputs,port,8192,12).map_err(str::to_string)?;
         plan.executable=executable;
         plan.cwd=within(&root,&plan.cwd,true)?;
         Self::start(plan,Duration::from_secs(180))

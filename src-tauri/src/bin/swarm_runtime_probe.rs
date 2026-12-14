@@ -264,19 +264,8 @@ fn real(engine:&str,sha:&str)->Result<(),String>{
         },
         _=>return Err("unknown_lab_engine".into()),
     };
-    let mut m=ManagedCandidate::start_verified_lab(inputs,sha)?;
-    let c=m.complete_smoke()?;
-    expect_answer(&c)?;
-    println!("LAB_NONSTREAM=PASS tokens={:?}",c.completion_tokens);
-    let (out,c)=m.stream_smoke(|_|true)?;
-    if out!=StreamOutcome::Complete{return Err("lab_stream_incomplete".into());}
-    expect_answer(&c)?;
-    println!("LAB_STREAM=PASS tokens={:?}",c.completion_tokens);
-    let (out,_)=m.stream_smoke(|_|false)?;
-    if out!=StreamOutcome::Cancelled{return Err("lab_cancel_not_observed".into());}
-    m.stop()?;
-    println!("LAB_OWNED_WORKER_STOP=PASS");
-    Ok(())
+    edgeswarm_unified_node_lib::runtime::managed_runtime_v1::
+        ManagedRuntimeV1::qualify_verified_lab_v190(inputs,sha)
 }
 fn run()->Result<(),String>{
     let a:Vec<String>=env::args().skip(1).collect();
