@@ -227,7 +227,7 @@ impl ControlReport {
             || !hex(&self.nonce,32) || !(1..=MAX_INT).contains(&self.issued_at_ms){
             return Err("control_report_invalid".into());
         }
-        Ok(format!("swarm-node-control-report-v1\\n{}\\n{}\\n{}\\n{}\\n{}\\n{}\\n{}\\n{}\\n{}\\n{}\\n{}",
+        Ok(format!("swarm-node-control-report-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             self.version,self.hardware_id,self.wallet,self.revision,
             self.command_id.as_deref().unwrap_or("-"),self.local_intent,
             self.outcome,self.model_id,self.runtime_sha256,self.nonce,self.issued_at_ms))
@@ -295,10 +295,13 @@ mod tests{
             command_id:Some("c".repeat(32)),local_intent:"running".into(),
             outcome:"started".into(),model_id:"qwen2.5:7b".into(),
             runtime_sha256:"d".repeat(64),nonce:"e".repeat(32),issued_at_ms:100_000};
-        let expected=format!("swarm-node-control-report-v1\\nnode-control-report-v1\\n{}\\n{}\\n7\\n{}\\nrunning\\nstarted\\nqwen2.5:7b\\n{}\\n{}\\n100000",
+        let expected=format!("swarm-node-control-report-v1\nnode-control-report-v1\n{}\n{}\n7\n{}\nrunning\nstarted\nqwen2.5:7b\n{}\n{}\n100000",
             "a".repeat(64),WALLET,"c".repeat(32),"d".repeat(64),"e".repeat(32));
         assert_eq!(r.message().unwrap(),expected);
         assert!(signer(&expected,&r.sign(KEY).unwrap(),WALLET).is_ok());
+        assert_eq!(expected.lines().count(),12);
+        assert_eq!(digest(expected.as_bytes()),
+            "e485d164975e0577897040b061397512ba1314b697b582b9c2e1cde063bfc9aa");
         r.command_id=None;
         assert!(r.message().is_err());
     }

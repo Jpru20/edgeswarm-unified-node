@@ -32,6 +32,38 @@ fn profile(a:&BoundAssignment)->Result<(),String>{
 // even if an interrupted write is incomplete, permanently denies rerun of
 // the same lease. Existing global node-instance ownership remains in force.
 // The server owns superseding attempts; never delete markers to force a retry.
+pub(crate) fn validate_dispatch_batch_v1(
+    tasks:&[TaskEnvelope],hardware:&str,
+    model:Option<&str>,capability:Option<&str>,
+    snapshot:&super::node_control_v1::Snapshot,limit:u16,
+)->Result<(),String>{
+    use super::node_control_v1::{self,Mode};
+    node_control_v1::validate_verified_snapshot(
+        hardware,None,snapshot).map_err(str::to_string)?;
+    if snapshot.mode!=Mode::Active{
+        return Err("controlled_batch_not_active".into());
+    }
+    if tasks.is_empty()||tasks.len()>usize::from(limit){
+        return Err("controlled_batch_capacity_invalid".into());
+    }
+    let mut ids=std::collections::HashSet::new();
+    let mut leases=std::collections::HashSet::new();
+    for task in tasks{
+        let a=BoundAssignment::from_task(task.clone(),hardware)?;
+        profile(&a)?;
+        let b=a.binding();
+        if Some(b.model_id.as_str())!=model
+            ||task.required_model.as_deref()!=capability
+            ||b.lease_epoch!=snapshot.lease_epoch{
+            return Err("controlled_batch_identity_mismatch".into());
+        }
+        if !ids.insert(b.task_id.clone())||!leases.insert(b.lease_id.clone()){
+            return Err("controlled_batch_duplicate_assignment".into());
+        }
+    }
+    Ok(())
+}
+
 fn reserve_execution(root:&Path,a:&BoundAssignment)->Result<String,String>{
     if !root.is_absolute(){return Err("controlled_journal_path_invalid".into());}
     let mut builder=fs::DirBuilder::new();builder.recursive(true);
@@ -442,6 +474,30 @@ mod tests{
         let mut v=serde_json::to_value(build_submit_result(t,output,EMAIL,WALLET,&hw(),KEY,10,"qwen2.5:3b","llama.cpp","cpu").unwrap()).unwrap();
         v["payload"]["finish_reason"]=json!("stop");v
     }
+    #[test]fn exclusive_dispatch_rejects_legacy_stale_and_duplicate_work(){
+        use crate::core::node_control_v1::{Snapshot,Mode,Operation};
+        let snapshot=Snapshot{
+            hardware_id:hw(),revision:1,lease_epoch:0,
+            mode:Mode::Active,operation:Operation::None,
+            command_id:Some("c".repeat(32)),
+        };
+        let t=task(false,LEASE);
+        let check=|tasks:&[TaskEnvelope],control:&Snapshot|
+            validate_dispatch_batch_v1(tasks,&hw(),Some("qwen2.5:3b"),
+                Some("Neural-Inference-3B"),control,2);
+        assert!(check(&[t.clone()],&snapshot).is_ok());
+        assert!(check(&[t.clone(),t.clone()],&snapshot).is_err());
+        let mut legacy=t.clone();
+        legacy.node_control_v1=None;
+        assert!(check(&[legacy],&snapshot).is_err());
+        let mut stale=snapshot.clone();
+        stale.lease_epoch=1;
+        assert!(check(&[t.clone()],&stale).is_err());
+        let mut drained=snapshot.clone();
+        drained.mode=Mode::Draining;
+        assert!(check(&[t],&drained).is_err());
+    }
+
     #[test]fn insufficient_slot_context_prevents_generation(){
         let (port,rt)=runtime_with_context(139);
         let llama=ProductionLlamaClient::new(format!("http://127.0.0.1:{port}")).unwrap();

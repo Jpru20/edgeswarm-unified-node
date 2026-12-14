@@ -1306,6 +1306,11 @@ fn run_claimed_task_worker_v1(
         Option<crate::core::company_model::CompanyModelRuntimeKeyV1>,
     stop: Arc<AtomicBool>,
 ) -> Result<TaskWorkerOutcomeV1, String> {
+    if crate::core::controlled_execution_v1::enabled()
+        && (task.node_control_v1.is_none()
+            ||!controlled_local_running_v1(stop.as_ref())){
+        return Err("controlled_worker_assignment_not_admitted".into());
+    }
     if task.node_control_v1.is_some(){
         use crate::core::{controlled_execution_v1,controlled_attempt_transport_v1::AttemptTransport};
         if !controlled_execution_v1::enabled(){
@@ -4624,6 +4629,30 @@ pub fn run_node_service(
             continue;
         }
 
+        if let Some((client,store))=control_session_v1.as_ref(){
+            let admission=(||->Result<(),String>{
+                use crate::core::node_control_v1::LocalIntent;
+                if !controlled_local_running_v1(&stop){
+                    return Err("controlled_local_stop".into());
+                }
+                let wallet=public_wallet.wallet_address.to_ascii_lowercase();
+                let fresh=client.poll(store,&wallet,private_key.as_str(),
+                    &auth.access_token,LocalIntent::Running)?;
+                if !fresh.fresh()||!controlled_local_running_v1(&stop){
+                    return Err("controlled_batch_authorization_expired".into());
+                }
+                crate::core::controlled_execution_v1::validate_dispatch_batch_v1(
+                    &tasks_v1,&hardware,active_selected_model.as_deref(),
+                    active_capability.as_deref(),&fresh.snapshot,operational_limit_v1)
+            })();
+            if let Err(error)=admission{
+                queued_claimed_tasks_v1.clear();
+                println!("CONTROLLED_BATCH_ADMISSION=HELD reason={error}");
+                thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+        }
+
         // Determine one neural execution model for this concurrent
         // batch. Any already-claimed task targeting another model is
         // retained locally for the next drained batch.
@@ -5143,7 +5172,7 @@ pub fn run_node_service(
                     .unwrap_or(false);
 
             // Correction redelivery remains exclusively dispatcher-owned.
-            if correction_requested_v1 {
+            if correction_requested_v1 && control_session_v1.is_none() {
                 let mut correction_v1 = None;
 
                 for attempt_v1 in 1..=3u8 {
@@ -5410,7 +5439,7 @@ pub fn run_node_service(
                 &active_snapshot_v1,
             )?;
 
-            if stop.load(Ordering::Acquire)
+            if control_session_v1.is_some() || stop.load(Ordering::Acquire)
                 || single_task_mode_v1
                 || !queued_claimed_tasks_v1.is_empty()
                 || active_worker_ids_v1.is_empty()
