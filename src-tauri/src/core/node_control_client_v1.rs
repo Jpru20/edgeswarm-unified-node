@@ -112,6 +112,59 @@ impl ControlClient{
         if port==0||port==18081{return Err("control_fixture_port_invalid".into());}
         Self::with_url(Url::parse(&format!("http://127.0.0.1:{port}/v1/node/control/poll")).map_err(|_|"control_fixture_url")?)
     }
+    pub(crate) fn request_auto_provision_v1(
+        &self,store:&ControlStore,fresh:&FreshControl,
+        wallet:&str,key:&str,bearer:&str,action:&str,
+    )->Result<(),String>{
+        use super::node_control_v1::{Mode,Operation};
+        let s=&fresh.snapshot;
+        let allowed=match action{
+            "refresh"=>s.mode==Mode::Active&&s.operation==Operation::None,
+            "resume"=>s.mode==Mode::Draining
+                &&s.operation==Operation::RefreshModels
+                &&fresh.maintenance_granted(),
+            _=>false,
+        };
+        if !allowed||bearer.is_empty()||!fresh.fresh()
+            ||store.saved()?.as_ref()!=Some(s){
+            return Err("auto_provision_control_not_current".into());
+        }
+        let poll=ControlPoll{
+            version:"node-control-poll-v1".into(),
+            hardware_id:store.hardware_id.clone(),wallet:wallet.into(),
+            nonce:uuid::Uuid::new_v4().simple().to_string(),
+            known_revision:Some(s.revision),local_intent:"running".into(),
+            issued_at_ms:now_ms()?,
+        };
+        let message=poll.auto_provision_message_v1(action)?;
+        let signature=super::result_signing::sign_eip191_message_v1(&message,key)?;
+        let url=self.url.join("/v1/node/control/auto-provision")
+            .map_err(|_|"auto_provision_url_invalid")?;
+        let response=self.http.post(url).bearer_auth(bearer)
+            .json(&json!({"poll":poll,"action":action,"signature":signature}))
+            .send().map_err(|_|"auto_provision_request_failed")?;
+        if response.status().as_u16()!=200{
+            return Err(format!("auto_provision_http_{}",response.status().as_u16()));
+        }
+        let mut bytes=Vec::new();
+        response.take((MAX_BODY+1) as u64).read_to_end(&mut bytes)
+            .map_err(|_|"auto_provision_response_failed")?;
+        if bytes.len()>MAX_BODY{
+            return Err("auto_provision_response_too_large".into());
+        }
+        let ack:serde_json::Value=serde_json::from_slice(&bytes)
+            .map_err(|_|"auto_provision_ack_invalid")?;
+        if ack["ok"].as_bool()!=Some(true)
+            ||ack["action"].as_str()!=Some(action)
+            ||ack["expectedRevision"].as_u64()!=Some(s.revision)
+            ||!ack["commandId"].as_str().is_some_and(|v|hex(v,32)){
+            return Err("auto_provision_ack_mismatch".into());
+        }
+        // Acknowledgement is not execution permission.
+        // The dispatcher must obtain a fresh signed snapshot.
+        Ok(())
+    }
+
     pub fn report(&self,store:&ControlStore,fresh:&FreshControl,
         wallet:&str,key:&str,bearer:&str,intent:LocalIntent,
         outcome:&str,model:&str,runtime_sha:&str)->Result<(),String>{

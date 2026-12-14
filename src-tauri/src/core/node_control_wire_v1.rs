@@ -122,6 +122,18 @@ impl ControlPoll{
             self.known_revision.map(|x|x.to_string()).unwrap_or_else(||"-".into()),
             self.local_intent,self.issued_at_ms))
     }
+    pub(crate) fn auto_provision_message_v1(
+        &self,action:&str,
+    )->Result<String,String>{
+        if !matches!(action,"refresh"|"resume")
+            ||self.local_intent!="running"
+            ||self.known_revision.unwrap_or(0)==0{
+            return Err("auto_provision_request_invalid".into());
+        }
+        Ok(format!("swarm-node-auto-provision-v1\n{action}\n{}",
+            self.message()?))
+    }
+
     pub fn sign(&self,key:&str)->Result<String,String>{
         sign_eip191_message_v1(&self.message()?,key)
     }

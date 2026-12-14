@@ -2835,6 +2835,28 @@ struct ControlledRefreshActivationV1{
     local:ProductionLlamaClient,
 }
 
+fn controlled_periodic_model_upgrade_v1(
+    state:&NodeState,current:&str,
+)->Result<bool,String>{
+    use crate::core::{signed_model_registry as registry,
+        model_provisioning as provisioning};
+    let previous=registry::active_or_cached_model_registry_v171()
+        .ok_or("periodic_previous_registry_missing")?;
+    let fresh=registry::fetch_signed_model_registry_v171()?;
+    if fresh.payload.issued_at_unix<previous.payload.issued_at_unix
+        ||!compatible_registry_refresh_v177(&previous.payload.models,
+            &fresh.payload.models,&state.models){
+        return Err("periodic_registry_recertification_required".into());
+    }
+    let recommendation=fetch_model_recommendation_v1(
+        "https://api.edgeswarm.io",&model_recommendation_payload_v1(state))?;
+    let (target,package)=provisioning::select_idle_refresh_target_v1(
+        &recommendation,&fresh,current,state.hardware.total_memory_bytes)?;
+    let upgrade=target.selected_model!=current&&package.is_some();
+    registry::install_verified_model_registry_v171(fresh);
+    Ok(upgrade)
+}
+
 fn execute_controlled_model_refresh_v1(
     m:&mut ControlledModelMaintenanceV1<'_>,
     journal:&crate::core::idle_provisioning_v1::JournalStore,
@@ -3769,6 +3791,7 @@ pub fn run_node_service(
     let mut controlled_outbox_cursor_v1=String::new();
     let mut last_control_report_revision_v1:Option<u64>=None;
     let mut next_control_start_v1=Instant::now();
+    let mut next_auto_resume_v1=Instant::now();
     let maintenance_journal_v1=if control_session_v1.is_some(){
         Some(crate::core::idle_provisioning_v1::JournalStore::open(
             &crate::adapters::app_data_dir().join("node-maintenance-v1"),&hardware)?)
@@ -4139,6 +4162,19 @@ pub fn run_node_service(
                                     if client.report(store,f,&wallet,private_key.as_str(),
                                         &auth.access_token,intent,outcome,model,sha).is_ok(){
                                         println!("CONTROL_REPORT_ACK={outcome}");
+                                        if outcome=="succeeded"
+                                            && completed&&warm
+                                            && f.snapshot.operation==Operation::RefreshModels
+                                            && Instant::now()>=next_auto_resume_v1
+                                            && controlled_local_running_v1(&stop){
+                                            next_auto_resume_v1=Instant::now()+Duration::from_secs(30);
+                                            match client.request_auto_provision_v1(
+                                                store,f,&wallet,private_key.as_str(),
+                                                &auth.access_token,"resume"){
+                                                Ok(())=>println!("AUTO_MODEL_RESUME_REQUESTED=true"),
+                                                Err(error)=>println!("AUTO_MODEL_RESUME_HELD={error}"),
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -4448,6 +4484,43 @@ pub fn run_node_service(
         };
 
         if tasks_v1.is_empty() {
+            if let Some((client,store))=control_session_v1.as_ref(){
+                if Instant::now()>=next_registry_refresh_v177
+                    && queued_claimed_tasks_v1.is_empty()
+                    && !single_task_mode_v1 && _managed_llama.is_some()
+                    && active_company_runtime_v1.is_none()
+                    && !training_runtime_download_in_flight_v1.load(Ordering::Acquire)
+                    && controlled_local_running_v1(&stop){
+                    next_registry_refresh_v177=Instant::now()+registry_interval_v177;
+                    let result=(||->Result<bool,String>{
+                        let current=active_selected_model.as_deref()
+                            .ok_or("periodic_active_model_missing")?;
+                        if !controlled_periodic_model_upgrade_v1(&state,current)?{
+                            return Ok(false);
+                        }
+                        if !controlled_local_running_v1(&stop)
+                            ||!controlled_refresh_dispatch_auth_v1(&mut auth){
+                            return Err("periodic_local_intent_changed".into());
+                        }
+                        send_heartbeat(&http,&auth_client,&mut auth,&base_heartbeat)?;
+                        let wallet=public_wallet.wallet_address.to_ascii_lowercase();
+                        let fresh=client.poll(store,&wallet,private_key.as_str(),
+                            &auth.access_token,crate::core::node_control_v1::LocalIntent::Running)?;
+                        if !controlled_local_running_v1(&stop){
+                            return Err("periodic_local_stop".into());
+                        }
+                        client.request_auto_provision_v1(store,&fresh,&wallet,
+                            private_key.as_str(),&auth.access_token,"refresh")?;
+                        Ok(true)
+                    })();
+                    match result{
+                        Ok(true)=>{println!("AUTO_MODEL_REFRESH_REQUESTED=true");continue;}
+                        Ok(false)=>println!("AUTO_MODEL_UPGRADE_AVAILABLE=false"),
+                        Err(error)=>{println!("AUTO_MODEL_REFRESH_DEFERRED={error}");continue;}
+                    }
+                }
+            }
+
             #[cfg(target_os = "linux")]
             if control_session_v1.is_none() && Instant::now() >= next_linux_update_check_v181
                 && queued_claimed_tasks_v1.is_empty()
