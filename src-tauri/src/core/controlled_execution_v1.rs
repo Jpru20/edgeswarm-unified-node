@@ -395,12 +395,39 @@ mod tests{
         });
         Server{port,done,join,seen}
     }
-    fn runtime()->(u16,JoinHandle<()>){
+    fn context_fixture(socket:&mut TcpStream,path:&str,raw:&[u8],
+        capacity:u32,counted:&mut Option<Value>)->bool{
+        let value=match path{
+            "/v1/chat/completions/input_tokens"=>{
+                let body:Value=serde_json::from_slice(raw).unwrap();
+                assert_eq!(body["max_tokens"],128);
+                *counted=Some(body);
+                json!({"object":"response.input_tokens","input_tokens":12})
+            }
+            "/props"=>json!({"total_slots":2}),
+            "/slots"=>json!([
+                {"id":0,"n_ctx":2048},
+                {"id":1,"n_ctx":capacity}
+            ]),
+            _=>return false,
+        };
+        reply(socket,200,"application/json",&serde_json::to_vec(&value).unwrap());
+        true
+    }
+
+    fn runtime()->(u16,JoinHandle<()>){runtime_with_context(2048)}
+
+    fn runtime_with_context(capacity:u32)->(u16,JoinHandle<()>){
         let l=TcpListener::bind(("127.0.0.1",0)).unwrap();let port=l.local_addr().unwrap().port();
+        let mut counted=None;
         let t=thread::spawn(move||loop{
             let (mut socket,_)=l.accept().unwrap();let (path,raw)=read_http(&mut socket);
-            if path=="/props"{reply(&mut socket,200,"application/json",br#"{}"#);continue;}
+            if context_fixture(&mut socket,&path,&raw,capacity,&mut counted){
+                if path=="/slots"&&capacity<140{break;}
+                continue;
+            }
             assert_eq!(path,"/v1/chat/completions");let v:Value=serde_json::from_slice(&raw).unwrap();
+            assert_eq!(counted.as_ref(),Some(&v));
             assert_eq!(v["max_tokens"],128);assert_eq!(v["stream"],true);
             assert_eq!(v["messages"][0]["content"],"Explain why backups preserve recoverability.");
             let data=concat!(
@@ -415,6 +442,19 @@ mod tests{
         let mut v=serde_json::to_value(build_submit_result(t,output,EMAIL,WALLET,&hw(),KEY,10,"qwen2.5:3b","llama.cpp","cpu").unwrap()).unwrap();
         v["payload"]["finish_reason"]=json!("stop");v
     }
+    #[test]fn insufficient_slot_context_prevents_generation(){
+        let (port,rt)=runtime_with_context(139);
+        let llama=ProductionLlamaClient::new(format!("http://127.0.0.1:{port}")).unwrap();
+        let fence=AtomicBool::new(false);
+        let t=task(false,LEASE);
+        let mut callback=|_:&str|panic!("oversized request generated output");
+        let err=llama.execute_customer_controlled_v1(
+            &t.prompt,&t.prompt,Some(128),Some(5000),&mut callback,&fence)
+            .err().expect("oversized request must be rejected");
+        rt.join().unwrap();
+        assert_eq!(err,"controlled_context_request_does_not_fit");
+    }
+
     #[test]fn actual_runtime_exact_start_stream_and_result_retry(){
         let dir=root();let t=task(true,LEASE);let server=backend("lost");
         let transport=AttemptTransport::loopback_fixture(server.port).unwrap();
@@ -513,11 +553,14 @@ mod tests{
         let transport=AttemptTransport::loopback_fixture(server.port).unwrap().with_cancel_signer(SERVER_WALLET).unwrap();
         let listener=TcpListener::bind("127.0.0.1:0").unwrap();
         let base=format!("http://{}",listener.local_addr().unwrap());
+        let mut counted=None;
         let rt=thread::spawn(move||loop{
             let (mut socket,_)=listener.accept().unwrap();
-            let (path,_)=read_http(&mut socket);
-            if path=="/props"{reply(&mut socket,200,"application/json",br#"{}"#);continue;}
+            let (path,raw)=read_http(&mut socket);
+            if context_fixture(&mut socket,&path,&raw,2048,&mut counted){continue;}
             assert_eq!(path,"/v1/chat/completions");
+            let body:Value=serde_json::from_slice(&raw).unwrap();
+            assert_eq!(counted.as_ref(),Some(&body));
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n").unwrap();
             ready.store(true,Ordering::Release);
             let mut b=[0;1];

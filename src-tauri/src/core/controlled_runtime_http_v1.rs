@@ -27,6 +27,37 @@ pub(crate) struct ControlledHttpReader<'a>{
 impl<'a> ControlledHttpReader<'a>{
     pub(crate) fn open(base:&str,body:&Value,timeout:Duration,fence:&'a AtomicBool)
         ->Result<(u16,Self),String>{
+        Self::open_path_v1(base,"/v1/chat/completions",Some(body),timeout,fence)
+    }
+
+    pub(crate) fn context_json_v1(base:&str,path:&str,body:Option<&Value>,
+        timeout:Duration,fence:&'a AtomicBool)->Result<Value,String>{
+        if path=="/v1/chat/completions"{
+            return Err("controlled_context_endpoint_denied".into());
+        }
+        let (status,reader)=Self::open_path_v1(base,path,body,timeout,fence)?;
+        if status!=200{
+            return Err(format!("controlled_context_probe_http_{status}"));
+        }
+        const LIMIT:u64=2*1024*1024;
+        let mut bytes=Vec::new();
+        reader.take(LIMIT+1).read_to_end(&mut bytes)
+            .map_err(|_|"controlled_context_probe_read_failed")?;
+        if bytes.len() as u64>LIMIT||fenced(fence){
+            return Err("controlled_context_probe_invalid".into());
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|_|"controlled_context_probe_json_invalid".into())
+    }
+
+    fn open_path_v1(base:&str,path:&str,body:Option<&Value>,
+        timeout:Duration,fence:&'a AtomicBool)->Result<(u16,Self),String>{
+        if !matches!((path,body.is_some()),
+            ("/v1/chat/completions",true)|
+            ("/v1/chat/completions/input_tokens",true)|
+            ("/props",false)|("/slots",false)){
+            return Err("controlled_runtime_endpoint_denied".into());
+        }
         if fenced(fence){return Err("controlled_execution_fenced".into());}
         let mut url=Url::parse(base).map_err(|_|"controlled_runtime_origin_invalid")?;
         if url.scheme()!="http"||!matches!(url.host_str(),Some("127.0.0.1"|"[::1]"|"::1"))
@@ -34,7 +65,7 @@ impl<'a> ControlledHttpReader<'a>{
             ||url.query().is_some()||url.fragment().is_some(){
             return Err("controlled_runtime_origin_invalid".into());
         }
-        url.set_path("/v1/chat/completions");
+        url.set_path(path);
         // New isolated HTTP/1 connection for this request. A cancelled
         // response must never share or retire a sibling's connection.
         let client=reqwest::Client::builder().no_proxy().redirect(Policy::none())
@@ -42,8 +73,11 @@ impl<'a> ControlledHttpReader<'a>{
             .build().map_err(|_|"controlled_runtime_client_failed")?;
         let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build()
             .map_err(|_|"controlled_runtime_executor_failed")?;
-        let request=client.post(url).header("Authorization","Bearer no-key")
-            .header("Connection","close").json(body).timeout(timeout);
+        let request=match body{
+            Some(body)=>client.post(url).json(body),
+            None=>client.get(url),
+        }.header("Authorization","Bearer no-key")
+            .header("Connection","close").timeout(timeout);
         let response=runtime.block_on(async { until_fenced(request.send(),fence).await })
             .map_err(|_|"controlled_execution_fenced")?
             .map_err(|e|if e.is_timeout(){"production_llama_stream_timeout"}else{"production_llama_stream_request_failed"})?;

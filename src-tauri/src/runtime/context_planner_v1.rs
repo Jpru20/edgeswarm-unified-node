@@ -30,6 +30,20 @@ fn pool_capacity(available:u64,fixed:u64,reserve:u64,per:u64,slots:u64)->Result<
     let left=available.checked_sub(add(fixed,reserve)?).ok_or("fixed_memory_unavailable")?;
     if per==0 { Ok(u64::MAX) } else { Ok(left/mul(per,slots)?) }
 }
+pub fn required_context_v1(input:u32,output:u32)->Result<u32,&'static str>{
+    if input==0||output==0{return Err("invalid_context_token_budget");}
+    input.checked_add(output).ok_or("context_overflow")
+}
+
+pub fn require_slot_fit_v1(input:u32,output:u32,capacity:u32)
+    ->Result<u32,&'static str>{
+    let needed=required_context_v1(input,output)?;
+    if capacity==0||needed>capacity{
+        return Err("controlled_context_request_does_not_fit");
+    }
+    Ok(needed)
+}
+
 pub fn plan(p:Profile,free:Pools,input:u32,authorized_output:u32,slots:u16)->Result<Plan,&'static str>{
     if input==0 || authorized_output==0 || slots==0 || slots>p.max_slots ||
         p.context_alignment==0 || p.min_context_per_slot==0 || p.max_context_per_slot<p.min_context_per_slot ||
@@ -38,7 +52,7 @@ pub fn plan(p:Profile,free:Pools,input:u32,authorized_output:u32,slots:u16)->Res
     }
     // A verified upper bound for complete rendered input and authorized
     // output is required. No arbitrary default, cap, or tokenizer guess.
-    let needed=input.checked_add(authorized_output).ok_or("context_overflow")?.max(p.min_context_per_slot);
+    let needed=required_context_v1(input,authorized_output)?.max(p.min_context_per_slot);
     let align=p.context_alignment as u64;
     let aligned=add(needed as u64,align-1)?/align*align;
     let slots64=slots as u64;
@@ -73,6 +87,16 @@ mod tests{
             bytes_per_token_per_slot:Pools{host:1,device:2},reserve:Pools{host:100,device:100},
             max_context_per_slot:8192,min_context_per_slot:512,context_alignment:256,max_slots:2,native_context_only:false}
     }
+    #[test]fn live_slot_admission_preserves_authorized_budget(){
+        assert_eq!(require_slot_fit_v1(1000,500,1500),Ok(1500));
+        assert_eq!(require_slot_fit_v1(1000,500,1499),
+            Err("controlled_context_request_does_not_fit"));
+        assert_eq!(require_slot_fit_v1(u32::MAX,1,u32::MAX),
+            Err("context_overflow"));
+        assert!(require_slot_fit_v1(1000,0,4096).is_err());
+        assert!(require_slot_fit_v1(1000,500,0).is_err());
+    }
+
     #[test]fn discrete_context_preserves_full_budget(){
         let p=profile();let free=Pools{host:5000,device:6000};
         let r=plan(p,free,1000,500,1).unwrap();

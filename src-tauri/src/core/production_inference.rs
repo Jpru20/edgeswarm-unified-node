@@ -336,6 +336,60 @@ fn apply_direct_reasoning_v180(body: &mut Value) {
         json!({"enable_thinking":false});
 }
 
+fn live_slot_context_v1(props:&Value,slots:&Value)->Result<u32,String>{
+    let count=props["total_slots"].as_u64()
+        .filter(|n|(1..=1024).contains(n))
+        .ok_or("controlled_context_slot_count_missing")?;
+    let slots=slots.as_array()
+        .ok_or("controlled_context_slots_invalid")?;
+    if slots.len() as u64!=count{
+        return Err("controlled_context_slot_count_mismatch".into());
+    }
+    let mut ids=std::collections::HashSet::new();
+    let mut minimum=u32::MAX;
+    for slot in slots{
+        let id=slot["id"].as_u64().ok_or("controlled_context_slot_id_missing")?;
+        if !ids.insert(id){
+            return Err("controlled_context_duplicate_slot".into());
+        }
+        let capacity=slot["n_ctx"].as_u64()
+            .and_then(|n|u32::try_from(n).ok()).filter(|n|*n>0)
+            .ok_or("controlled_context_slot_capacity_missing")?;
+        minimum=minimum.min(capacity);
+    }
+    Ok(minimum)
+}
+
+fn require_controlled_live_context_v1(
+    base:&str,body:&Value,authorized:Option<u64>,
+    started:Instant,timeout:Duration,fence:&std::sync::atomic::AtomicBool,
+)->Result<(),String>{
+    use crate::core::controlled_runtime_http_v1::ControlledHttpReader;
+    let output=authorized.and_then(|n|u32::try_from(n).ok())
+        .filter(|n|*n>0&&*n<u32::MAX)
+        .ok_or("controlled_context_bounded_output_required")?;
+    if body["max_tokens"].as_u64()!=Some(u64::from(output)){
+        return Err("controlled_context_authorized_budget_changed".into());
+    }
+    let query=|path:&str,payload:Option<&Value>|->Result<Value,String>{
+        let remaining=timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero(){return Err("controlled_context_deadline".into());}
+        ControlledHttpReader::context_json_v1(base,path,payload,
+            remaining.min(Duration::from_secs(12)),fence)
+    };
+    let counted=query("/v1/chat/completions/input_tokens",Some(body))?;
+    let input=counted["input_tokens"].as_u64()
+        .and_then(|n|u32::try_from(n).ok()).filter(|n|*n>0)
+        .ok_or("controlled_context_input_count_missing")?;
+    let props=query("/props",None)?;
+    let slots=query("/slots",None)?;
+    let capacity=live_slot_context_v1(&props,&slots)?;
+    let needed=crate::runtime::context_planner_v1::
+        require_slot_fit_v1(input,output,capacity).map_err(str::to_string)?;
+    println!("CONTROLLED_CONTEXT_FIT=PASS input={input} output={output} required={needed} capacity={capacity}");
+    Ok(())
+}
+
 impl ProductionLlamaClient {
     pub fn new(base_url: impl Into<String>) -> Result<Self, String> {
         let http = Client::builder()
@@ -592,8 +646,16 @@ impl ProductionLlamaClient {
         // connection. The legacy transport and existing SSE parser remain.
         let response:Box<dyn std::io::Read+'_>=if let Some(fence)=controlled_fence{
             use std::io::Read;
+            require_controlled_live_context_v1(
+                &self.base_url,&body,max_output_tokens,
+                started,request_timeout_v1,fence)?;
+            check_controlled_fence()?;
+            let remaining=request_timeout_v1.saturating_sub(started.elapsed());
+            if remaining.is_zero(){
+                return Err("controlled_context_deadline".into());
+            }
             let (status,mut reader)=crate::core::controlled_runtime_http_v1::ControlledHttpReader::open(
-                &self.base_url,&body,request_timeout_v1,fence)?;
+                &self.base_url,&body,remaining,fence)?;
             if !(200..300).contains(&status){
                 let mut raw=Vec::new();
                 let _=reader.by_ref().take(64*1024).read_to_end(&mut raw);
