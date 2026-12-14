@@ -31,6 +31,10 @@ impl ManagedRuntimeV1 {
         match self { Self::LlamaCpp(runtime) => runtime.acceleration() }
     }
 
+    pub fn stop_verified_v1(&mut self) -> Result<(), String> {
+        match self { Self::LlamaCpp(runtime) => runtime.stop_verified_v1() }
+    }
+
     pub fn observed_exit_v1(&mut self) -> Result<Option<std::process::ExitStatus>, String> {
         match self { Self::LlamaCpp(runtime) => runtime.observed_exit_v1() }
     }

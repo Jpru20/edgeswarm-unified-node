@@ -258,8 +258,14 @@ fn production_owner_selftest(exe:PathBuf)->Result<(),String>{
         if runtime.observed_exit_v1()?.is_some() || runtime.acceleration()!="cpu"{
             return Err("production_runtime_identity_or_health_failed".into());
         }
+        runtime.stop_verified_v1()?;
+        if runtime.observed_exit_v1()?.is_none(){
+            return Err("controlled_owned_runtime_still_running".into());
+        }
+        runtime.stop_verified_v1()?;
         drop(runtime);
     }
+    println!("PRODUCTION_RUNTIME_VERIFIED_STOP=PASS");
     println!("PRODUCTION_RUNTIME_OWNER_RESTART=PASS");
     println!("UNCERTIFIED_ENGINE_ADMISSION=PASS");
     Ok(())

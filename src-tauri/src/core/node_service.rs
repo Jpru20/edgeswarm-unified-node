@@ -2597,6 +2597,50 @@ struct IdleModelMigrationV177 {
     fallback_acceleration: String,
 }
 
+fn controlled_local_running_v1(stop:&AtomicBool)->bool {
+    use crate::core::desired_state::{effective_desired_node_state_v1,DesiredNodeStateV1};
+    !stop.load(Ordering::Acquire)
+        && effective_desired_node_state_v1().desired_state==DesiredNodeStateV1::Running
+}
+
+fn controlled_held_heartbeat_v1(base:&ProductionHeartbeatV1)->ProductionHeartbeatV1 {
+    let mut h=base.clone();
+    h.status="offline".into();
+    h.model_status="runtime_unavailable".into();
+    h.current_task_ids.clear();
+    h.capabilities.clear();
+    h.eligible_model_capabilities.clear();
+    h.models_available.clear();
+    h.metadata.model_capacity_v1.clear();
+    h
+}
+
+fn verified_idle_runtime_config_v177(
+    state:&NodeState,id:&str
+)->Result<(LlamaProcessConfig,String),String>{
+    use crate::core::signed_model_registry as registry;
+        let model = state.models.iter().find(|m| m.selected_model == id
+            && m.status == "ready"
+            && m.capacity_status == crate::core::capacity::CapacityStatus::Certified
+            && m.certified_concurrency.unwrap_or(0) > 0)
+            .ok_or_else(|| "model_migration_target_not_certified".to_string())?;
+        let definition = registry::signed_model_definition_v171(id)
+            .ok_or_else(|| "model_migration_definition_missing".to_string())?;
+        let model_path = resolve_active_model_path_v1(id)?;
+        let path = std::path::Path::new(&model_path);
+        let filename = path.file_name().and_then(|s| s.to_str())
+            .ok_or_else(|| "model_migration_filename_missing".to_string())?;
+        let artifact = definition.artifacts.iter().find(|a|
+            a.artifact_role == "model" && a.filename == filename)
+            .ok_or_else(|| "model_migration_artifact_missing".to_string())?;
+        if !crate::core::certificate_match::sha256_file(path)?
+            .eq_ignore_ascii_case(&artifact.sha256) {
+            return Err("model_migration_artifact_hash_mismatch".into());
+        }
+        Ok((execution_config_for_certified_model_v1(model_path, &model.acceleration, id)?,
+            model.acceleration.clone()))
+}
+
 fn prepare_idle_model_migration_v177(
     state: &NodeState,
     current: &str,
@@ -2622,30 +2666,8 @@ fn prepare_idle_model_migration_v177(
     if target.selected_model == current {
         return Ok((None, fresh));
     }
-    let verified_config = |id: &str| -> Result<(LlamaProcessConfig, String), String> {
-        let model = state.models.iter().find(|m| m.selected_model == id
-            && m.status == "ready"
-            && m.capacity_status == crate::core::capacity::CapacityStatus::Certified
-            && m.certified_concurrency.unwrap_or(0) > 0)
-            .ok_or_else(|| "model_migration_target_not_certified".to_string())?;
-        let definition = registry::signed_model_definition_v171(id)
-            .ok_or_else(|| "model_migration_definition_missing".to_string())?;
-        let model_path = resolve_active_model_path_v1(id)?;
-        let path = std::path::Path::new(&model_path);
-        let filename = path.file_name().and_then(|s| s.to_str())
-            .ok_or_else(|| "model_migration_filename_missing".to_string())?;
-        let artifact = definition.artifacts.iter().find(|a|
-            a.artifact_role == "model" && a.filename == filename)
-            .ok_or_else(|| "model_migration_artifact_missing".to_string())?;
-        if !crate::core::certificate_match::sha256_file(path)?
-            .eq_ignore_ascii_case(&artifact.sha256) {
-            return Err("model_migration_artifact_hash_mismatch".into());
-        }
-        Ok((execution_config_for_certified_model_v1(model_path, &model.acceleration, id)?,
-            model.acceleration.clone()))
-    };
-    let (target_config, target_acceleration) = verified_config(&target.selected_model)?;
-    let (fallback_config, fallback_acceleration) = verified_config(current)?;
+    let (target_config, target_acceleration) = verified_idle_runtime_config_v177(state,&target.selected_model)?;
+    let (fallback_config, fallback_acceleration) = verified_idle_runtime_config_v177(state,current)?;
     Ok((Some(IdleModelMigrationV177 {
         target: target.selected_model, target_config, target_acceleration,
         fallback_config, fallback_acceleration,
@@ -2991,10 +3013,30 @@ pub fn run_node_service(
     }
 
     println!("WALLET_UNLOCKED=true");
+    let control_session_v1 = if crate::core::controlled_execution_v1::enabled() {
+        use crate::core::node_control_client_v1::{ControlClient,ControlStore};
+        let signer=crate::core::controlled_execution_v1::approved_control_signer()
+            .ok_or("controlled_signer_not_approved")?;
+        let root=crate::adapters::app_data_dir().join("node-control-v1");
+        Some((ControlClient::new_https("https://api.edgeswarm.io/","api.edgeswarm.io")?,
+            ControlStore::open(&root,&hardware,signer)?))
+    } else { None };
+
+    if control_session_v1.is_some() {
+        if crate::core::production_task_http::api_base()!="https://api.edgeswarm.io" {
+            return Err("controlled_backend_origin_not_approved".into());
+        }
+        if env::var("EDGESWARM_LLAMA_BASE_URL").ok().is_some_and(|v|!v.trim().is_empty()) {
+            return Err("controlled_external_runtime_not_owned".into());
+        }
+        if !controlled_local_running_v1(&stop) { return Ok(()); }
+    }
+
 
     let mut base_heartbeat =
         ProductionHeartbeatV1::from_node_state(&state, env!("CARGO_PKG_VERSION"), "laptop", &[]);
 
+    if control_session_v1.is_none() {
     // MODEL_PACK_STARTUP_SYNC_V171
     // Existing certified execution remains
     // available if optional pack migration
@@ -3165,6 +3207,8 @@ pub fn run_node_service(
             &[],
         );
 
+    }
+
     let mut active_selected_model = base_heartbeat.model_id.clone();
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -3208,7 +3252,7 @@ pub fn run_node_service(
     let mut active_company_runtime_v1:
         Option<crate::core::company_model::CompanyModelRuntimeKeyV1> = None;
 
-    let mut llama = if neural_ready {
+    let mut llama = if neural_ready && control_session_v1.is_none() {
         let llama_base_url = match env::var("EDGESWARM_LLAMA_BASE_URL") {
             Ok(value) if !value.trim().is_empty() => {
                 println!("LLAMA_RUNTIME_OWNERSHIP=external");
@@ -3252,6 +3296,9 @@ pub fn run_node_service(
         client.health_check()?;
         println!("LOCAL_RUNTIME_READY=true");
         Some(client)
+    } else if control_session_v1.is_some() {
+        println!("CONTROLLED_RUNTIME_START_DEFERRED=true");
+        None
     } else {
         println!("NODE_CAPABILITY_MODE=deterministic_only");
         println!("NEURAL_RUNTIME_REQUIRED=false");
@@ -3291,13 +3338,18 @@ pub fn run_node_service(
         .map_err(|_| "backend_http_client_failed".to_string())?;
 
     #[cfg(target_os = "linux")]
-    crate::core::linux_update_v181::wait_for_activation_v181(
-        &http, &auth_client, &mut auth, &base_heartbeat, &stop)?;
+    if control_session_v1.is_none(){
+        crate::core::linux_update_v181::wait_for_activation_v181(
+            &http,&auth_client,&mut auth,&base_heartbeat,&stop)?;
+    }
+    let initial_heartbeat_v1=if control_session_v1.is_some(){
+        controlled_held_heartbeat_v1(&base_heartbeat)
+    }else{base_heartbeat.clone()};
     let readiness_status = send_heartbeat(
         &http,
         &auth_client,
         &mut auth,
-        &base_heartbeat,
+        &initial_heartbeat_v1,
     )?;
 
     println!("READINESS_HEARTBEAT_HTTP_STATUS={readiness_status}");
@@ -3338,15 +3390,9 @@ pub fn run_node_service(
         Instant::now() - Duration::from_secs(120);
     let mut last_controlled_outbox_scan_v1=Instant::now()-Duration::from_secs(30);
     let mut controlled_outbox_cursor_v1=String::new();
-    let control_session_v1 = if crate::core::controlled_execution_v1::enabled() {
-        use crate::core::node_control_client_v1::{ControlClient,ControlStore};
-        let signer=crate::core::controlled_execution_v1::approved_control_signer()
-            .ok_or("controlled_signer_not_approved")?;
-        let root=crate::adapters::app_data_dir().join("node-control-v1");
-        Some((ControlClient::new_https("https://api.edgeswarm.io/","api.edgeswarm.io")?,
-            ControlStore::open(&root,&hardware,signer)?))
-    } else { None };
     let mut last_control_report_revision_v1:Option<u64>=None;
+    let mut next_control_start_v1=Instant::now();
+
 
 
     loop {
@@ -3421,43 +3467,130 @@ pub fn run_node_service(
             }
         }
 
-        // Signed control is additional authorization, never a replacement
-        // for task leases, release trust or existing execution contracts.
+        // CONTROLLED_IDLE_RUNTIME_LIFECYCLE_V1
         if let Some((client,store))=control_session_v1.as_ref(){
-            use crate::core::node_control_v1::{LocalIntent,Mode};
+            use crate::core::node_control_v1::{self,Inputs,LocalIntent,Plan,Worker};
             if queued_claimed_tasks_v1.is_empty(){
-                let intent=LocalIntent::Running;
-                let fresh=client.poll(store,&public_wallet.wallet_address,
-                    private_key.as_str(),&auth.access_token,intent);
-                match fresh {
-                    Ok(fresh) if fresh.fresh() && fresh.snapshot.mode==Mode::Active=>{},
-                    Ok(fresh)=>{
-                        if last_control_report_revision_v1!=Some(fresh.snapshot.revision)
-                            && !stop.load(Ordering::Acquire){
-                            if let (Some(model),Some(sha))=(base_heartbeat.model_id.as_deref(),
-                                base_heartbeat.metadata.runtime_sha256.as_deref()){
-                                send_heartbeat(&http,&auth_client,&mut auth,&base_heartbeat)?;
-                                if client.report(store,&fresh,&public_wallet.wallet_address,
-                                    private_key.as_str(),&auth.access_token,intent,
-                                    "received",model,sha).is_ok(){
-                                    last_control_report_revision_v1=Some(fresh.snapshot.revision);
-                                }
+                let running=controlled_local_running_v1(&stop);
+                let intent=if running {LocalIntent::Running}else{LocalIntent::UserStopped};
+                let wallet=public_wallet.wallet_address.to_ascii_lowercase();
+                let fresh=client.poll(store,&wallet,private_key.as_str(),
+                    &auth.access_token,intent).ok();
+                let plan=node_control_v1::decide(Inputs{
+                    hardware_id:&hardware,local_intent:intent,
+                    verified_snapshot:fresh.as_ref().map(|f|&f.snapshot),
+                    control_fresh:fresh.as_ref().is_some_and(|f|f.fresh()),
+                    maintenance_granted:fresh.as_ref().is_some_and(|f|f.maintenance_granted()),
+                    worker:if _managed_llama.is_some()&&llama.is_some(){
+                        Worker::ApprovedReady
+                    }else{Worker::Stopped},
+                    active_attempts:0,journal:None,
+                });
+
+                if plan==Plan::StartApprovedWorker && Instant::now()>=next_control_start_v1 {
+                    next_control_start_v1=Instant::now()+Duration::from_secs(30);
+                    let result=(||->Result<(),String>{
+                        let selected=active_selected_model.as_deref()
+                            .ok_or("controlled_certified_model_missing")?;
+                        let previous=crate::core::signed_model_registry::active_or_cached_model_registry_v171()
+                            .ok_or("controlled_registry_missing")?;
+                        let registry=crate::core::signed_model_registry::fetch_signed_model_registry_v171()?;
+                        if registry.payload.issued_at_unix<previous.payload.issued_at_unix
+                            || !compatible_registry_refresh_v177(&previous.payload.models,
+                                &registry.payload.models,&state.models){
+                            return Err("controlled_registry_recertification_required".into());
+                        }
+                        crate::core::signed_model_registry::install_verified_model_registry_v171(registry);
+                        let next_state=NodeState::detect();
+                        let (config,acceleration)=verified_idle_runtime_config_v177(&next_state,selected)?;
+                        let slots=certified_concurrency_for_model_v1(&next_state,selected);
+                        let expected=&fresh.as_ref().ok_or("control_snapshot_missing")?.snapshot;
+                        let before=client.poll(store,&wallet,private_key.as_str(),
+                            &auth.access_token,LocalIntent::Running)?;
+                        if &before.snapshot!=expected || !before.fresh()
+                            || !controlled_local_running_v1(&stop){
+                            return Err("control_changed_before_runtime_start".into());
+                        }
+                        let (runtime,local)=start_checked_idle_runtime_v177(&config,&acceleration,slots)?;
+                        let mut heartbeat=ProductionHeartbeatV1::from_node_state(
+                            &next_state,env!("CARGO_PKG_VERSION"),"laptop",&[]);
+                        let mut limit=apply_active_model_heartbeat_v1(&mut heartbeat,&next_state,selected)?;
+                        if single_task_mode_v1 {limit=1;}
+                        heartbeat.concurrency_limit=limit;
+                        heartbeat.runtime_acceleration=acceleration.clone();
+                        #[cfg(target_os="linux")]
+                        crate::core::linux_update_v181::wait_for_activation_v181(
+                            &http,&auth_client,&mut auth,&heartbeat,&stop)?;
+                        let after=client.poll(store,&wallet,private_key.as_str(),
+                            &auth.access_token,LocalIntent::Running)?;
+                        if &after.snapshot!=expected || !after.fresh()
+                            || !controlled_local_running_v1(&stop){
+                            return Err("control_changed_during_runtime_start".into());
+                        }
+                        send_heartbeat(&http,&auth_client,&mut auth,&heartbeat)?;
+                        state=next_state;
+                        runtime_acceleration=acceleration;
+                        operational_limit_v1=limit;
+                        active_capability=heartbeat.model_capability.clone();
+                        active_runtime=heartbeat.runtime.clone();
+                        poll_capabilities=heartbeat.capabilities.clone();
+                        base_heartbeat=heartbeat;
+                        _managed_llama=Some(runtime);
+                        llama=Some(local);
+                        active_company_runtime_v1=None;
+                        Ok(())
+                    })();
+                    match result{
+                        Ok(())=>{
+                            println!("CONTROLLED_RUNTIME_RECOVERY=PASS");
+                            last_idle_heartbeat=Instant::now();
+                            continue;
+                        }
+                        Err(_)=>println!("CONTROLLED_RUNTIME_RECOVERY=DEFERRED"),
+                    }
+                }
+
+                if plan.allows_new_work() && controlled_local_running_v1(&stop)
+                    && fresh.as_ref().is_some_and(|f|f.fresh()){
+                    last_control_report_revision_v1=None;
+                }else{
+                    let was_owned=_managed_llama.is_some();
+                    let warm=plan==Plan::AwaitVerifiedResume
+                        && fresh.as_ref().is_some_and(|f|f.fresh())
+                        && controlled_local_running_v1(&stop)
+                        && llama.as_ref().is_some_and(|c|c.health_check().is_ok());
+                    if !warm{
+                        llama=None;
+                        if let Some(runtime)=_managed_llama.as_mut(){
+                            runtime.stop_verified_v1()?;
+                        }
+                        _managed_llama=None;
+                        active_company_runtime_v1=None;
+                    }
+                    let revision=fresh.as_ref().map(|f|f.snapshot.revision);
+                    if (was_owned&&!warm) || revision!=last_control_report_revision_v1
+                        || last_idle_heartbeat.elapsed()>=Duration::from_secs(10){
+                        let heartbeat=if warm{base_heartbeat.clone()}
+                            else{controlled_held_heartbeat_v1(&base_heartbeat)};
+                        last_idle_heartbeat=Instant::now();
+                        last_control_report_revision_v1=revision;
+                        if send_heartbeat(&http,&auth_client,&mut auth,&heartbeat).is_ok(){
+                            if let (Some(f),Some(model),Some(sha))=(fresh.as_ref(),
+                                heartbeat.model_id.as_deref(),heartbeat.metadata.runtime_sha256.as_deref()){
+                                let outcome=if warm{"ready"}else{"received"};
+                                let _=client.report(store,f,&wallet,private_key.as_str(),
+                                    &auth.access_token,intent,outcome,model,sha);
                             }
                         }
-                        println!("CONTROL_DISPATCH_HELD=true");
-                        thread::sleep(Duration::from_secs(2));
-                        continue;
                     }
-                    Err(_)=>{
-                        println!("CONTROL_DISPATCH_AUTHORIZATION_UNAVAILABLE=true");
-                        thread::sleep(Duration::from_secs(2));
-                        continue;
-                    }
+                    if !controlled_local_running_v1(&stop){return Ok(());}
+                    thread::sleep(Duration::from_secs(2));
+                    continue;
                 }
             }
         }
 
-        if crate::core::capacity_test_control::
+        if control_session_v1.is_none() && crate::core::capacity_test_control::
             capacity_test_request_pending_v1()
         {
             if !queued_claimed_tasks_v1.is_empty() {
@@ -3782,7 +3915,7 @@ pub fn run_node_service(
             // A successful empty dispatch response and an empty local queue
             // establish local quiescence. W10's device lock separately checks
             // reserved work that has not yet reached this worker.
-            if Instant::now() >= next_registry_refresh_v177
+            if control_session_v1.is_none() && Instant::now() >= next_registry_refresh_v177
                 && queued_claimed_tasks_v1.is_empty()
                 && !stop.load(Ordering::Acquire)
                 && !single_task_mode_v1

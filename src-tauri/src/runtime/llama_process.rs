@@ -275,6 +275,19 @@ impl ManagedLlamaProcess {
             .map_err(|e| format!("managed_llama_exit_observation_failed:{e}"))
     }
 
+    pub fn stop_verified_v1(&mut self) -> Result<(), String> {
+        if self.observed_exit_v1()?.is_none() {
+            if self.child.kill().is_err() && self.observed_exit_v1()?.is_none() {
+                return Err("managed_runtime_stop_failed".into());
+            }
+            self.child.wait().map_err(|_| "managed_runtime_wait_failed")?;
+        }
+        if self.observed_exit_v1()?.is_none() {
+            return Err("managed_runtime_exit_not_confirmed".into());
+        }
+        Ok(())
+    }
+
     pub fn stop(&mut self) {
         match self.child.try_wait() {
             Ok(Some(_)) => {}
