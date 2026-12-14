@@ -1,0 +1,245 @@
+use serde::{Deserialize,Serialize};
+use std::collections::HashSet;
+use super::multi_runtime_v1::Engine;
+
+#[derive(Debug,Clone,Deserialize,Serialize,PartialEq,Eq)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct EngineArtifactV190{
+    pub path:String,
+    pub bytes:u64,
+    pub sha256:String,
+    #[serde(default)]
+    pub download_url:Option<String>,
+    #[serde(default)]
+    pub executable:bool,
+}
+
+#[derive(Debug,Clone,Deserialize,Serialize,PartialEq,Eq)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct EngineProfileV190{
+    pub profile_id:String,
+    pub engine:String,
+    pub platform:String,
+    pub architecture:String,
+    pub selected_model:String,
+    pub artifact_id:String,
+    pub capability:String,
+    pub quantization:String,
+    pub context_tokens:u32,
+    pub max_output_tokens:u32,
+    pub min_available_ram_bytes:u64,
+    pub min_available_vram_bytes:u64,
+    pub runtime_files:Vec<EngineArtifactV190>,
+    pub model_files:Vec<EngineArtifactV190>,
+    pub model_path:String,
+    #[serde(default)]
+    pub experts_path:Option<String>,
+}
+
+fn safe_path(s:&str)->bool{
+    !s.is_empty() && s.len()<=512 &&
+    s.split('/').all(|p|!p.is_empty() && p!="." && p!=".." &&
+        p.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)))
+}
+
+impl EngineProfileV190{
+    pub(crate) fn validate(&self)->Result<Engine,String>{
+        let engine=match self.engine.as_str(){
+            "zinc"=>Engine::Zinc,
+            "gizinfer"=>Engine::GizInfer,
+            _=>return Err("engine_profile_runtime_invalid".into()),
+        };
+        if !safe_path(&self.profile_id)||self.profile_id.contains('/')
+            ||self.platform!="linux"||self.architecture!="x64"
+            ||self.context_tokens<256||self.context_tokens>8192
+            ||self.max_output_tokens==0
+            ||self.max_output_tokens>=self.context_tokens
+            ||self.min_available_ram_bytes<1024*1024*1024
+            ||self.min_available_vram_bytes<1024*1024*1024
+            ||self.selected_model.is_empty()||self.artifact_id.is_empty()
+            ||self.quantization.is_empty()
+            ||!self.capability.starts_with("Neural-Inference-")
+            ||self.runtime_files.is_empty()||self.model_files.is_empty(){
+            return Err("engine_profile_invalid".into());
+        }
+        let mut paths=HashSet::new();
+        for f in self.runtime_files.iter().chain(&self.model_files){
+            if let Some(raw)=f.download_url.as_ref(){
+                let url=reqwest::Url::parse(raw)
+                    .map_err(|_|"engine_artifact_url_invalid")?;
+                if url.scheme()!="https"||url.host_str().is_none()
+                    ||!url.username().is_empty()||url.password().is_some()
+                    ||url.fragment().is_some(){
+                    return Err("engine_artifact_url_invalid".into());
+                }
+            }
+            if f.bytes==0||!safe_path(&f.path)||!paths.insert(&f.path)
+                ||f.sha256.len()!=64
+                ||!f.sha256.bytes().all(|b|b.is_ascii_hexdigit()){
+                return Err("engine_profile_artifact_invalid".into());
+            }
+        }
+        let executable=match engine{
+            Engine::Zinc=>"zinc/zig-out/bin/zn",
+            Engine::GizInfer=>".giz/bin/giz",
+            _=>unreachable!(),
+        };
+        if !self.runtime_files.iter().any(|f|f.path==executable){
+            return Err("engine_profile_executable_missing".into());
+        }
+        if !self.runtime_files.iter().any(|f|
+            f.path==executable&&f.executable)
+            ||self.model_files.iter().any(|f|f.executable)
+            ||!safe_path(&self.model_path)
+            ||!self.model_files.iter().any(|f|
+                f.path.starts_with(&format!("{}/",self.model_path))){
+            return Err("engine_profile_entrypoint_invalid".into());
+        }
+        match (engine,self.experts_path.as_ref()){
+            (Engine::Zinc,Some(path)) if safe_path(path)
+                &&self.model_files.iter().any(|f|&f.path==path)=>{},
+            (Engine::GizInfer,None)=>{},
+            _=>return Err("engine_profile_model_layout_invalid".into()),
+        }
+        Ok(engine)
+    }
+}
+
+impl EngineProfileV190{
+    pub(crate) fn verify_payload(
+        &self,root:&std::path::Path,
+        mut check:impl FnMut()->Result<(),String>,
+    )->Result<(),String>{
+        use std::{fs,collections::HashMap,path::PathBuf};
+        self.validate()?;
+        if !fs::symlink_metadata(root).map_err(|_|"engine_pack_missing")?
+            .file_type().is_dir(){
+            return Err("engine_pack_root_invalid".into());
+        }
+        let mut expected=self.runtime_files.iter().chain(&self.model_files)
+            .map(|f|(PathBuf::from(&f.path),f))
+            .collect::<HashMap<_,_>>();
+        let mut pending=vec![root.to_path_buf()];
+        while let Some(dir)=pending.pop(){
+            check()?;
+            for entry in fs::read_dir(dir).map_err(|_|"engine_pack_read_failed")?{
+                let entry=entry.map_err(|_|"engine_pack_entry_failed")?;
+                let path=entry.path();
+                let kind=entry.file_type().map_err(|_|"engine_pack_type_failed")?;
+                if kind.is_dir(){pending.push(path);continue;}
+                if !kind.is_file(){
+                    return Err("engine_pack_nonregular_artifact".into());
+                }
+                let rel=path.strip_prefix(root).map_err(|_|"engine_pack_path")?;
+                let artifact=expected.remove(rel)
+                    .ok_or("engine_pack_unapproved_file")?;
+                if entry.metadata().map_err(|_|"engine_pack_metadata")?.len()
+                    !=artifact.bytes {
+                    return Err("engine_pack_size_mismatch".into());
+                }
+                let sha=crate::core::certificate_match::
+                    sha256_file_guarded_v1(&path,&mut check)?;
+                if !sha.eq_ignore_ascii_case(&artifact.sha256){
+                    return Err("engine_pack_hash_mismatch".into());
+                }
+            }
+        }
+        if !expected.is_empty(){
+            return Err("engine_pack_required_files_missing".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_resources(&self)->Result<(),String>{
+        if !cfg!(all(target_os="linux",target_arch="x86_64")){
+            return Err("engine_profile_platform_unsupported".into());
+        }
+        let hw=crate::core::hardware::HardwareInfo::detect();
+        if hw.available_memory_bytes<self.min_available_ram_bytes{
+            return Err("engine_profile_insufficient_ram".into());
+        }
+        let out=std::process::Command::new("/usr/bin/timeout")
+            .args(["5s","/usr/bin/nvidia-smi","--id=0",
+                "--query-gpu=memory.free","--format=csv,noheader,nounits"])
+            .output().map_err(|_|"engine_gpu_probe_unavailable")?;
+        if !out.status.success(){
+            return Err("engine_gpu_probe_failed".into());
+        }
+        let free=std::str::from_utf8(&out.stdout)
+            .map_err(|_|"engine_gpu_probe_invalid")?.trim()
+            .parse::<u64>().map_err(|_|"engine_gpu_probe_invalid")?;
+        if free.checked_mul(1024*1024).unwrap_or(0)<self.min_available_vram_bytes{
+            return Err("engine_profile_insufficient_vram".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use serde_json::json;
+    use std::{fs,path::Path};
+
+    fn artifact(path:&str,data:&[u8],executable:bool)->EngineArtifactV190{
+        EngineArtifactV190{
+            path:path.into(),bytes:data.len() as u64,
+            sha256:crate::core::node_control_wire_v1::digest(data),
+            download_url:None,executable,
+        }
+    }
+
+    fn profile(engine:&str)->EngineProfileV190{
+        let zinc=engine=="zinc";
+        let executable=if zinc{"zinc/zig-out/bin/zn"}else{".giz/bin/giz"};
+        let mut files=vec![artifact("models/raw/weights.bin",b"weights",false)];
+        if zinc{files.push(artifact("models/experts.q4x",b"experts",false));}
+        serde_json::from_value(json!({
+            "profileId":format!("{engine}-test"),
+            "engine":engine,"platform":"linux","architecture":"x64",
+            "selectedModel":format!("{engine}:test"),"artifactId":"test",
+            "capability":"Neural-Inference-30B","quantization":"test",
+            "contextTokens":8192,"maxOutputTokens":512,
+            "minAvailableRamBytes":1073741824u64,
+            "minAvailableVramBytes":1073741824u64,
+            "runtimeFiles":[artifact(executable,b"runtime",true)],
+            "modelFiles":files,"modelPath":"models/raw",
+            "expertsPath":if zinc{Some("models/experts.q4x")}else{None}
+        })).unwrap()
+    }
+
+    fn write(root:&Path,rel:&str,bytes:&[u8]){
+        let p=root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p,bytes).unwrap();
+    }
+
+    #[test]
+    fn exact_engine_packages_and_tampering(){
+        for engine in ["zinc","gizinfer"]{
+            let p=profile(engine);
+            assert!(p.validate().is_ok());
+            let root=std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            write(&root,&p.runtime_files[0].path,b"runtime");
+            write(&root,"models/raw/weights.bin",b"weights");
+            if engine=="zinc"{write(&root,"models/experts.q4x",b"experts");}
+            assert!(p.verify_payload(&root,||Ok(())).is_ok());
+            write(&root,"models/raw/weights.bin",b"altered");
+            assert!(p.verify_payload(&root,||Ok(())).is_err());
+            write(&root,"models/raw/weights.bin",b"weights");
+            write(&root,"unapproved.bin",b"extra");
+            assert!(p.verify_payload(&root,||Ok(())).is_err());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn unsafe_profile_rejected(){
+        let mut p=profile("zinc");
+        p.model_files[0].path="../escape".into();
+        assert!(p.validate().is_err());
+        let mut p=profile("gizinfer");
+        p.runtime_files[0].download_url=Some("http://example.org/bin".into());
+        assert!(p.validate().is_err());
+    }
+}

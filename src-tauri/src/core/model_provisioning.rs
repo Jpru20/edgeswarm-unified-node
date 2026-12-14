@@ -592,6 +592,13 @@ fn download_artifact_v1(
     artifact: &ModelArtifactV1,
     guard: &DownloadGuardV1,
 ) -> Result<PathBuf, String> {
+    download_sized_artifact_v190(client,root,artifact,guard,None)
+}
+
+fn download_sized_artifact_v190(
+    client:&Client,root:&Path,artifact:&ModelArtifactV1,
+    guard:&DownloadGuardV1,expected_bytes:Option<u64>,
+)->Result<PathBuf,String>{
     guard.check()?;
     fs::create_dir_all(root).map_err(|e| format!("model_directory_failed:{e}"))?;
     if guard.controlled(){
@@ -635,6 +642,9 @@ fn download_artifact_v1(
     }
 
     let total = remote_artifact_size_v1(client, artifact)?;
+    if expected_bytes.is_some_and(|expected|expected!=total){
+        return Err("signed_artifact_remote_size_mismatch".into());
+    }
     let required = total.checked_mul(2)
         .and_then(|n| n.checked_add(1024*1024*1024))
         .ok_or("model_download_disk_budget_overflow")?;
@@ -1220,4 +1230,152 @@ mod tests {
 
         assert!(parse_model_recommendation_v1(&unsafe_name).is_err());
     }
+}
+
+pub(crate) fn approved_engine_profile_v190<'a>(
+    rec:&ModelRecommendationV1,
+    registry:&'a crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
+)->Result<&'a crate::runtime::engine_profile_v190::EngineProfileV190,String>{
+    let now=std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_|"engine_registry_clock_invalid")?.as_secs();
+    if rec.download_blocked||registry.payload.expires_at_unix<=now{
+        return Err("engine_recommendation_not_authorized".into());
+    }
+    let profile=registry.payload.engine_profiles_v190.iter()
+        .find(|p|p.selected_model==rec.model_id
+            &&p.engine==rec.runtime
+            &&rec.capability.as_deref()==Some(p.capability.as_str()))
+        .ok_or("recommended_engine_profile_not_signed")?;
+    profile.validate()?;
+    Ok(profile)
+}
+
+pub(crate) fn engine_pack_root_v190(
+    profile:&crate::runtime::engine_profile_v190::EngineProfileV190,
+)->Result<PathBuf,String>{
+    let identity=serde_json::to_vec(profile)
+        .map_err(|_|"engine_profile_identity_failed")?;
+    let digest=crate::core::node_control_wire_v1::digest(&identity);
+    Ok(fs::canonicalize(model_root_v1())
+        .map_err(|_|"engine_model_root_missing")?
+        .join("_engine_packs_v190").join(digest).join("payload"))
+}
+
+#[cfg(target_os="linux")]
+fn private_engine_directory_v190(path:&Path)->Result<(),String>{
+    use std::os::unix::fs::{DirBuilderExt,PermissionsExt};
+    match fs::DirBuilder::new().mode(0o700).create(path){
+        Ok(())=>{},
+        Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
+        Err(e)=>return Err(e.to_string()),
+    }
+    let meta=fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+    if !meta.file_type().is_dir()||meta.permissions().mode()&0o077!=0{
+        return Err("engine_package_directory_not_private".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os="linux")]
+pub(crate) fn stage_engine_pack_v190(
+    rec:&ModelRecommendationV1,
+    registry:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
+    cancel:Arc<AtomicBool>,
+)->Result<PathBuf,String>{
+    use std::os::unix::fs::PermissionsExt;
+    let guard=DownloadGuardV1(Some(cancel));
+    guard.check()?;
+    let profile=approved_engine_profile_v190(rec,registry)?;
+    profile.require_resources()?;
+    fs::create_dir_all(model_root_v1()).map_err(|e|e.to_string())?;
+    let payload=engine_pack_root_v190(profile)?;
+    let pack=payload.parent().ok_or("engine_pack_parent_missing")?;
+    private_engine_directory_v190(pack.parent().ok_or("engine_store_missing")?)?;
+    private_engine_directory_v190(pack)?;
+    private_engine_directory_v190(&payload)?;
+
+    let lockpath=pack.join("download.lock");
+    if lockpath.exists()&&!fs::symlink_metadata(&lockpath)
+        .map_err(|e|e.to_string())?.file_type().is_file(){
+        return Err("engine_package_lock_invalid".into());
+    }
+    let lock=OpenOptions::new().read(true).write(true).create(true)
+        .open(lockpath).map_err(|e|e.to_string())?;
+    fs2::FileExt::try_lock_exclusive(&lock)
+        .map_err(|_|"engine_package_busy")?;
+
+    let files=profile.runtime_files.iter().chain(&profile.model_files);
+    let mut missing=0u64;
+    let mut largest=0u64;
+    for f in files.clone(){
+        if !payload.join(&f.path).exists(){
+            missing=missing.checked_add(f.bytes).ok_or("engine_size_overflow")?;
+            largest=largest.max(f.bytes);
+        }
+    }
+    if missing>0{
+        let required=missing.checked_add(largest)
+            .and_then(|v|v.checked_add(1024*1024*1024))
+            .ok_or("engine_disk_budget_overflow")?;
+        if fs2::available_space(pack).map_err(|e|e.to_string())?<required{
+            return Err("engine_package_insufficient_disk".into());
+        }
+    }
+
+    let cache=pack.join("downloads");
+    private_engine_directory_v190(&cache)?;
+    let http=Client::builder().https_only(true).no_proxy()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build().map_err(|e|e.to_string())?;
+
+    for (index,f) in files.enumerate(){
+        guard.check()?;
+        approved_engine_profile_v190(rec,registry)?;
+        let dest=payload.join(&f.path);
+        let mut dir=payload.clone();
+        let components=f.path.split('/').collect::<Vec<_>>();
+        for component in &components[..components.len()-1]{
+            dir.push(component);
+            private_engine_directory_v190(&dir)?;
+        }
+        if let Some(hash)=idle_file_hash_v1(&dest,&guard)?{
+            if !hash.eq_ignore_ascii_case(&f.sha256)
+                ||fs::metadata(&dest).map_err(|e|e.to_string())?.len()!=f.bytes{
+                return Err("engine_existing_artifact_conflict".into());
+            }
+            continue;
+        }
+        if !rec.should_download{
+            return Err("engine_download_not_authorized".into());
+        }
+        let url=f.download_url.clone().ok_or("engine_download_url_missing")?;
+        let source_dir=cache.join(index.to_string());
+        private_engine_directory_v190(&source_dir)?;
+        for entry in fs::read_dir(&source_dir).map_err(|e|e.to_string())?{
+            if !entry.map_err(|e|e.to_string())?.file_type()
+                .map_err(|e|e.to_string())?.is_file(){
+                return Err("engine_download_entry_invalid".into());
+            }
+        }
+        let artifact=ModelArtifactV1{
+            model_id:Some(profile.selected_model.clone()),
+            filename:"payload.bin".into(),
+            download_url:url,sha256:f.sha256.to_ascii_lowercase(),
+            artifact_role:"engine-payload".into(),
+        };
+        let source=download_sized_artifact_v190(
+            &http,&source_dir,&artifact,&guard,Some(f.bytes))?;
+        if fs::metadata(&source).map_err(|e|e.to_string())?.len()!=f.bytes{
+            return Err("engine_download_size_mismatch".into());
+        }
+        guard.check()?;
+        fs::set_permissions(&source,fs::Permissions::from_mode(
+            if f.executable{0o500}else{0o400})).map_err(|e|e.to_string())?;
+        fs::hard_link(&source,&dest).map_err(|_|"engine_publish_no_replace_failed")?;
+    }
+    guard.check()?;
+    approved_engine_profile_v190(rec,registry)?;
+    Ok(payload)
 }

@@ -1082,6 +1082,7 @@ fn model_recommendation_payload_v1(state: &NodeState) -> Value {
 
 fn sync_recommended_model_pack_v171(
     state: &NodeState,
+    stop: &Arc<AtomicBool>,
 ) -> Result<bool, String> {
     let payload =
         model_recommendation_payload_v1(
@@ -1123,6 +1124,24 @@ fn sync_recommended_model_pack_v171(
             "MODEL_PROVISIONING_REQUIRED=false"
         );
 
+        return Ok(false);
+    }
+
+    if matches!(recommendation.runtime.as_str(),"zinc"|"gizinfer"){
+        #[cfg(target_os="linux")]
+        {
+            if !controlled_local_running_v1(stop){
+                return Ok(false);
+            }
+            if recommendation.should_download{
+                let registry=crate::core::signed_model_registry::
+                    fetch_signed_model_registry_v171()?;
+                crate::core::model_provisioning::stage_engine_pack_v190(
+                    &recommendation,&registry,stop.clone())?;
+                println!("SIGNED_ENGINE_PACKAGE_STAGED=true");
+            }
+        }
+        // Staging is not capacity certification or paid execution approval.
         return Ok(false);
     }
 
@@ -2489,9 +2508,7 @@ fn run_capacity_test_at_idle_v1(
         runtime_v1.acceleration().to_string();
 
     let client_v1 =
-        ProductionLlamaClient::new(
-            runtime_v1.base_url().to_string()
-        )
+        ProductionLlamaClient::new_owned_v190(&runtime_v1)
         .map_err(|error| {
             format!(
                 "capacity_test_runtime_restore_client_failed:{error}"
@@ -3074,7 +3091,7 @@ fn start_checked_idle_runtime_profile_v1(
         return Err("model_migration_acceleration_mismatch".into());
     }
     let base = runtime.base_url().to_string();
-    let llama = ProductionLlamaClient::new(base.clone())?;
+    let llama = ProductionLlamaClient::new_owned_v190(&runtime)?;
     llama.health_check()?;
     let http = Client::builder().no_proxy().timeout(Duration::from_secs(5))
         .build().map_err(|_| "model_migration_health_client_failed".to_string())?;
@@ -3445,7 +3462,7 @@ pub fn run_node_service(
 
     let pack_sync_v171 =
         sync_recommended_model_pack_v171(
-            &state,
+            &state,&stop,
         );
 
     match pack_sync_v171 {
@@ -3691,7 +3708,10 @@ pub fn run_node_service(
             }
         };
 
-        let client = ProductionLlamaClient::new(llama_base_url)?;
+        let client = match _managed_llama.as_ref(){
+            Some(runtime)=>ProductionLlamaClient::new_owned_v190(runtime)?,
+            None=>ProductionLlamaClient::new(llama_base_url)?,
+        };
         client.health_check()?;
         println!("LOCAL_RUNTIME_READY=true");
         Some(client)
@@ -4960,9 +4980,7 @@ pub fn run_node_service(
                 runtime_acceleration =
                     runtime_v1.acceleration().to_string();
 
-                let client_v1 = ProductionLlamaClient::new(
-                    runtime_v1.base_url().to_string(),
-                )?;
+                let client_v1 = ProductionLlamaClient::new_owned_v190(&runtime_v1)?;
 
                 client_v1.health_check()?;
 

@@ -187,6 +187,40 @@ pub fn linux_lab_launch(inputs: LaunchInputs) -> Result<LaunchPlan, &'static str
     })
 }
 
+
+pub(crate) fn linux_candidate_launch_v190(
+    inputs:LaunchInputs,port:u16,context:u32,threads:u32,
+)->Result<LaunchPlan,&'static str>{
+    if !cfg!(all(target_os="linux",target_arch="x86_64")){
+        return Err("native_candidate_platform_not_certified");
+    }
+    if port<1024||matches!(port,18081|18082)
+        ||context<256||context>LAB_CONTEXT||threads==0||threads>64{
+        return Err("native_candidate_resource_profile_invalid");
+    }
+    let mut plan=linux_lab_launch(inputs)?;
+    fn arg(args:&mut [OsString],flag:&str,value:String)
+        ->Result<(),&'static str>{
+        let i=args.iter().position(|v|v==std::ffi::OsStr::new(flag))
+            .ok_or("candidate_argument_missing")?;
+        *args.get_mut(i+1).ok_or("candidate_argument_invalid")?=value.into();
+        Ok(())
+    }
+    arg(&mut plan.args,"--port",port.to_string())?;
+    match plan.protocol.layout{
+        ModelLayout::CheckpointAndExperts=>{
+            arg(&mut plan.args,"--ctx",context.to_string())?;
+            arg(&mut plan.args,"--threads",threads.to_string())?;
+        }
+        ModelLayout::ModelDirectory=>{
+            arg(&mut plan.args,"--context",context.to_string())?;
+        }
+        _=>return Err("candidate_layout_invalid"),
+    }
+    plan.port=port;
+    Ok(plan)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,18 +4,87 @@
 use super::llama_process::{LlamaProcessConfig, ManagedLlamaProcess};
 use super::multi_runtime_v1::Engine;
 
-#[cfg(any(test, feature = "dev-tools"))]
-#[path = "managed_runtime_lab_v1.rs"]
-mod lab;
+#[path = "managed_runtime_candidate_v190.rs"]
+mod candidate;
 
 #[cfg(any(test, feature = "dev-tools"))]
-pub use self::lab::*;
+pub use self::candidate::*;
 
 pub enum ManagedRuntimeV1 {
     LlamaCpp(ManagedLlamaProcess),
+    Zinc(candidate::ManagedCandidate),
+    GizInfer(candidate::ManagedCandidate),
 }
 
 impl ManagedRuntimeV1 {
+    #[cfg(target_os="linux")]
+    pub(crate) fn start_approved_engine_v190(
+        rec:&crate::core::model_provisioning::ModelRecommendationV1,
+        registry:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
+        port:u16,threads:u32,mut check:impl FnMut()->Result<(),String>,
+    )->Result<Self,String>{
+        use super::multi_runtime_v1::{CandidateModel,LaunchInputs};
+        use crate::core::model_provisioning as provisioning;
+        check()?;
+        let profile=provisioning::approved_engine_profile_v190(rec,registry)?;
+        let engine=profile.validate()?;
+        profile.require_resources()?;
+        let root=provisioning::engine_pack_root_v190(profile)?;
+        if std::fs::canonicalize(&root).ok()!=Some(root.clone()){
+            return Err("engine_payload_root_changed".into());
+        }
+        profile.verify_payload(&root,&mut check)?;
+        let (executable,model)=match engine{
+            Engine::Zinc=>(
+                root.join("zinc/zig-out/bin/zn"),
+                CandidateModel::Zinc{
+                    checkpoint:root.join(&profile.model_path),
+                    experts:root.join(profile.experts_path.as_ref()
+                        .ok_or("zinc_experts_missing")?),
+                }),
+            Engine::GizInfer=>(
+                root.join(".giz/bin/giz"),
+                CandidateModel::GizInfer{
+                    directory:root.join(&profile.model_path),
+                }),
+            _=>return Err("engine_profile_invalid".into()),
+        };
+        let plan=super::multi_runtime_v1::linux_candidate_launch_v190(
+            LaunchInputs{executable,home:root,model},
+            port,profile.context_tokens,threads)
+            .map_err(str::to_string)?;
+        check()?;
+        provisioning::approved_engine_profile_v190(rec,registry)?;
+        profile.require_resources()?;
+        Self::start_candidate_owned_v190(
+            engine,plan,std::time::Duration::from_secs(300),check)
+    }
+
+    pub(crate) fn engine_v190(&self)->Engine{
+        match self{
+            Self::LlamaCpp(_)=>Engine::LlamaCpp,
+            Self::Zinc(_)=>Engine::Zinc,
+            Self::GizInfer(_)=>Engine::GizInfer,
+        }
+    }
+
+    pub(super) fn start_candidate_owned_v190(
+        engine:Engine,plan:super::multi_runtime_v1::LaunchPlan,
+        timeout:std::time::Duration,
+        check:impl FnMut()->Result<(),String>,
+    )->Result<Self,String>{
+        if engine==Engine::LlamaCpp ||
+            plan.protocol!=super::multi_runtime_v1::protocol(engine){
+            return Err("candidate_runtime_identity_mismatch".into());
+        }
+        let r=candidate::ManagedCandidate::start_guarded_v190(plan,timeout,check)?;
+        match engine{
+            Engine::Zinc=>Ok(Self::Zinc(r)),
+            Engine::GizInfer=>Ok(Self::GizInfer(r)),
+            Engine::LlamaCpp=>Err("candidate_engine_invalid".into()),
+        }
+    }
+
     pub fn start(engine: Engine, config: &LlamaProcessConfig) -> Result<Self, String> {
         Self::start_guarded_v1(engine,config,||Ok(()))
     }
@@ -36,18 +105,18 @@ impl ManagedRuntimeV1 {
     }
 
     pub fn base_url(&self) -> &str {
-        match self { Self::LlamaCpp(runtime) => runtime.base_url() }
+        match self { Self::LlamaCpp(r)=>r.base_url(), Self::Zinc(r)|Self::GizInfer(r)=>r.base_url() }
     }
 
     pub fn acceleration(&self) -> &str {
-        match self { Self::LlamaCpp(runtime) => runtime.acceleration() }
+        match self { Self::LlamaCpp(r)=>r.acceleration(), Self::Zinc(_)|Self::GizInfer(_)=>"unverified" }
     }
 
     pub fn stop_verified_v1(&mut self) -> Result<(), String> {
-        match self { Self::LlamaCpp(runtime) => runtime.stop_verified_v1() }
+        match self { Self::LlamaCpp(r)=>r.stop_verified_v1(), Self::Zinc(r)|Self::GizInfer(r)=>r.stop_verified_v1() }
     }
 
     pub fn observed_exit_v1(&mut self) -> Result<Option<std::process::ExitStatus>, String> {
-        match self { Self::LlamaCpp(runtime) => runtime.observed_exit_v1() }
+        match self { Self::LlamaCpp(r)=>r.observed_exit_v1(), Self::Zinc(r)|Self::GizInfer(r)=>r.observed_exit_v1() }
     }
 }

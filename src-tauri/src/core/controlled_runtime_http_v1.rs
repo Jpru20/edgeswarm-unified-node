@@ -32,7 +32,11 @@ impl<'a> ControlledHttpReader<'a>{
 
     pub(crate) fn context_json_v1(base:&str,path:&str,body:Option<&Value>,
         timeout:Duration,fence:&'a AtomicBool)->Result<Value,String>{
-        if path=="/v1/chat/completions"{
+        if path=="/v1/chat/completions" &&
+            !body.is_some_and(|b|
+                b["n_predict"].as_u64()==Some(0)
+                &&b["stream"].as_bool()==Some(false)
+                &&b["max_tokens"].as_u64().is_some_and(|n|n>0)){
             return Err("controlled_context_endpoint_denied".into());
         }
         let (status,reader)=Self::open_path_v1(base,path,body,timeout,fence)?;
@@ -55,7 +59,7 @@ impl<'a> ControlledHttpReader<'a>{
         if !matches!((path,body.is_some()),
             ("/v1/chat/completions",true)|
             ("/v1/chat/completions/input_tokens",true)|
-            ("/props",false)|("/slots",false)){
+            ("/props",false)|("/slots",false)|("/v1/models",false)){
             return Err("controlled_runtime_endpoint_denied".into());
         }
         if fenced(fence){return Err("controlled_execution_fenced".into());}

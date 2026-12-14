@@ -90,6 +90,10 @@ pub struct MacosModelRetirementV177 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedModelRegistryPayloadV1 {
+    #[serde(default)]
+    pub engine_profiles_v190:
+        Vec<crate::runtime::engine_profile_v190::EngineProfileV190>,
+
     pub registry_version: String,
     pub issued_at_unix: u64,
     pub expires_at_unix: u64,
@@ -570,6 +574,18 @@ fn validate_registry_payload_v171(
         }
     }
 
+    let mut profile_ids=HashSet::new();
+    let mut selected_ids=payload.models.iter()
+        .map(|m|m.selected_model.to_ascii_lowercase())
+        .collect::<HashSet<_>>();
+    for profile in &payload.engine_profiles_v190{
+        profile.validate()?;
+        if !profile_ids.insert(profile.profile_id.to_ascii_lowercase())
+            ||!selected_ids.insert(profile.selected_model.to_ascii_lowercase()){
+            return Err("engine_profile_duplicate_identity".into());
+        }
+    }
+
     validate_windows_retirements_v177(payload)?;
     validate_macos_retirements_v177(payload)?;
     Ok(())
@@ -919,6 +935,7 @@ mod tests {
             now_unix_v171().unwrap();
 
         SignedModelRegistryPayloadV1 {
+            engine_profiles_v190:Vec::new(),
             registry_version:
                 MODEL_REGISTRY_PAYLOAD_VERSION_V1
                     .into(),

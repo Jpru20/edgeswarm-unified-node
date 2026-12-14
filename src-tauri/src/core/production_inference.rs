@@ -195,8 +195,13 @@ fn vision_chat_content_v171(
     )
 }
 
+use crate::runtime::multi_runtime_v1::{
+    self as runtime_protocol_v190,Engine as InferenceEngineV190,
+};
+
 #[derive(Clone)]
 pub struct ProductionLlamaClient {
+    engine_v190:InferenceEngineV190,
     http: Client,
     base_url: String,
     context_v176: std::sync::Arc<std::sync::OnceLock<RuntimeContextV176>>,
@@ -343,6 +348,7 @@ fn live_slot_context_v1(props:&Value,slots:&Value)->Result<u32,String>{
 }
 
 fn require_controlled_live_context_v1(
+    engine:InferenceEngineV190,
     base:&str,body:&Value,authorized:Option<u64>,
     started:Instant,timeout:Duration,fence:&std::sync::atomic::AtomicBool,
 )->Result<(),String>{
@@ -359,7 +365,22 @@ fn require_controlled_live_context_v1(
         ControlledHttpReader::context_json_v1(base,path,payload,
             remaining.min(Duration::from_secs(12)),fence)
     };
-    let counted=query("/v1/chat/completions/input_tokens",Some(body))?;
+    let counted=match engine{
+        InferenceEngineV190::LlamaCpp=>
+            query("/v1/chat/completions/input_tokens",Some(body))?,
+        InferenceEngineV190::Zinc=>{
+            let mut probe=body.clone();
+            probe["n_predict"]=json!(0);
+            probe["stream"]=json!(false);
+            let result=query("/v1/chat/completions",Some(&probe))?;
+            if result["usage"]["completion_tokens"].as_u64()!=Some(0){
+                return Err("zinc_context_probe_generated_output".into());
+            }
+            json!({"input_tokens":result["usage"]["prompt_tokens"]})
+        }
+        InferenceEngineV190::GizInfer=>
+            return Err("gizinfer_native_context_adapter_required".into()),
+    };
     let input=counted["input_tokens"].as_u64()
         .and_then(|n|u32::try_from(n).ok()).filter(|n|*n>0)
         .ok_or("controlled_context_input_count_missing")?;
@@ -381,6 +402,7 @@ impl ProductionLlamaClient {
             .map_err(|_| "production_llama_client_build_failed".to_string())?;
 
         Ok(Self {
+            engine_v190:InferenceEngineV190::LlamaCpp,
             http,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             context_v176: Default::default(),
@@ -388,7 +410,18 @@ impl ProductionLlamaClient {
         })
     }
 
+
+    pub(crate) fn new_owned_v190(
+        runtime:&crate::runtime::managed_runtime_v1::ManagedRuntimeV1,
+    )->Result<Self,String>{
+        let mut client=Self::new(runtime.base_url())?;
+        client.engine_v190=runtime.engine_v190();
+        Ok(client)
+    }
+
     fn adaptive_reasoning_supported_v180(&self) -> bool {
+        if self.engine_v190!=InferenceEngineV190::LlamaCpp{return false;}
+
         if std::env::var("SWARM_ADAPTIVE_REASONING_V1")
             .ok().as_deref().map_or(!cfg!(any(target_os="windows", target_os="linux")), |v| v != "1") {
             return false;
@@ -411,7 +444,22 @@ impl ProductionLlamaClient {
         })
     }
 
+
     pub fn health_check(&self) -> Result<(), String> {
+        if self.engine_v190!=InferenceEngineV190::LlamaCpp{
+            let protocol=runtime_protocol_v190::protocol(self.engine_v190);
+            let fence=std::sync::atomic::AtomicBool::new(false);
+            let data=crate::core::controlled_runtime_http_v1::
+                ControlledHttpReader::context_json_v1(
+                    &self.base_url,protocol.readiness_path,None,
+                    Duration::from_secs(5),&fence)?;
+            let ready=data["data"].as_array().is_some_and(|models|
+                models.len()==1&&models[0]["id"].as_str()==Some(protocol.model_alias)
+                &&models[0].pointer("/status/value").and_then(Value::as_str)
+                    .map_or(true,|v|v=="loaded"));
+            return if ready{Ok(())}else{Err("candidate_model_not_ready".into())};
+        }
+
         let response = self
             .http
             .get(format!("{}/health", self.base_url))
@@ -509,6 +557,11 @@ impl ProductionLlamaClient {
     where
         F: FnMut(&str),
     {
+
+        if self.engine_v190!=InferenceEngineV190::LlamaCpp &&
+            (controlled_fence.is_none()||funding_v176.is_some()){
+            return Err("candidate_execution_profile_not_certified".into());
+        }
         let check_controlled_fence=||->Result<(),String>{
             if controlled_fence.is_some_and(|f|f.load(std::sync::atomic::Ordering::Acquire)){
                 return Err("controlled_execution_fenced".into());
@@ -559,7 +612,7 @@ impl ProductionLlamaClient {
         );
 
         let mut body = json!({
-            "model": "local-model",
+            "model": runtime_protocol_v190::protocol(self.engine_v190).model_alias,
             "messages": [
                 {
                     "role": "user",
@@ -629,7 +682,7 @@ impl ProductionLlamaClient {
         let response:Box<dyn std::io::Read+'_>=if let Some(fence)=controlled_fence{
             use std::io::Read;
             require_controlled_live_context_v1(
-                &self.base_url,&body,max_output_tokens,
+                self.engine_v190,&self.base_url,&body,max_output_tokens,
                 started,request_timeout_v1,fence)?;
             check_controlled_fence()?;
             let remaining=request_timeout_v1.saturating_sub(started.elapsed());
@@ -961,6 +1014,9 @@ impl ProductionLlamaClient {
         planner_json: bool,
         policy_prompt: Option<&str>,
     ) -> Result<ProductionInferenceResult, String> {
+        if self.engine_v190!=InferenceEngineV190::LlamaCpp{
+            return Err("candidate_legacy_execution_not_certified".into());
+        }
         let prompt = prompt.trim();
 
         if prompt.is_empty() {
@@ -1024,7 +1080,7 @@ impl ProductionLlamaClient {
             };
 
         let mut body = json!({
-            "model": "local-model",
+            "model": runtime_protocol_v190::protocol(self.engine_v190).model_alias,
             "messages": [
                 {
                     "role": "user",

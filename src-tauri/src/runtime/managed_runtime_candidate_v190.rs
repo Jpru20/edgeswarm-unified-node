@@ -37,6 +37,7 @@ pub struct ManagedCandidate {
     protocol: Protocol,
     port: u16,
     stopped: bool,
+    base_url:String,
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -181,6 +182,14 @@ fn read_sse<R: BufRead,F:FnMut(&str)->bool>(mut reader:R, mut on_text:F)
 
 impl ManagedCandidate {
     fn start(plan: LaunchPlan, timeout:Duration) -> Result<Self,String> {
+        Self::start_guarded_v190(plan,timeout,||Ok(()))
+    }
+
+    pub(super) fn start_guarded_v190(
+        plan:LaunchPlan,timeout:Duration,
+        mut check:impl FnMut()->Result<(),String>,
+    )->Result<Self,String>{
+        check()?;
         if plan.port==0 || plan.port==18081 { return Err("candidate_port_forbidden".into()); }
         let guard=TcpListener::bind(("127.0.0.1",plan.port))
             .map_err(|_| "candidate_port_occupied".to_string())?;
@@ -200,19 +209,20 @@ impl ManagedCandidate {
         // Never attach to, terminate, or adopt an unrelated listening process.
         drop(guard);
         let child=command.spawn().map_err(|e| format!("candidate_spawn_failed:{e}"))?;
-        let mut this=Self{child,client:http,protocol:plan.protocol,port:plan.port,stopped:false};
-        if let Err(e)=this.wait_ready(timeout) {
+        let mut this=Self{child,client:http,protocol:plan.protocol,port:plan.port,stopped:false,base_url:format!("http://127.0.0.1:{}",plan.port)};
+        if let Err(e)=this.wait_ready(timeout,&mut check) {
             let cleanup=this.stop();
             return Err(format!("{e};cleanup={}",cleanup.is_ok()));
         }
         Ok(this)
     }
 
-    fn wait_ready(&mut self, timeout:Duration) -> Result<(),String> {
+    fn wait_ready(&mut self,timeout:Duration,check:&mut impl FnMut()->Result<(),String>)->Result<(),String>{
         let deadline=Instant::now()+timeout;
         let http=client(Duration::from_secs(2))?;
         let url=format!("http://127.0.0.1:{}{}",self.port,self.protocol.readiness_path);
         while Instant::now()<deadline {
+            check()?;
             if self.child.try_wait().map_err(|_| "candidate_child_status_failed")?.is_some() {
                 return Err("candidate_exited_before_ready".into());
             }
@@ -296,6 +306,22 @@ impl ManagedCandidate {
             self.stop()?;
         }
         result
+    }
+
+
+    pub(super) fn base_url(&self)->&str{&self.base_url}
+
+    pub(super) fn observed_exit_v1(&mut self)
+        ->Result<Option<std::process::ExitStatus>,String>{
+        self.child.try_wait().map_err(|_|"candidate_exit_observation_failed".into())
+    }
+
+    pub(super) fn stop_verified_v1(&mut self)->Result<(),String>{
+        self.stop()?;
+        if self.observed_exit_v1()?.is_none(){
+            return Err("candidate_exit_not_confirmed".into());
+        }
+        Ok(())
     }
 
     pub fn stop(&mut self) -> Result<(),String> {
