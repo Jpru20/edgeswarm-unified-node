@@ -208,7 +208,7 @@ mod tests{
         assert_eq!(decide(true,true,true,0,true,500,50,Some(&c),true),Work::RollbackApproved);
     }
     fn record()->Record{Record{hardware_id:"a".repeat(64),revision:4,command_id:"b".repeat(32),
-        operation:super::node_control_v1::Operation::RestartWorker,target_model:"qwen2.5:7b".into(),target_identity:"c".repeat(64),prior_identity:Some("d".repeat(64)),stage:Stage::Started}}
+        operation:crate::core::node_control_v1::Operation::RestartWorker,target_model:"qwen2.5:7b".into(),target_identity:"c".repeat(64),prior_identity:Some("d".repeat(64)),stage:Stage::Started}}
     #[test]fn durable_restart_never_replays_as_new_work(){
         use crate::core::node_control_v1::{self,Mode,Operation,Phase,Plan,Inputs,LocalIntent,Worker,Snapshot};
         let r=record();
