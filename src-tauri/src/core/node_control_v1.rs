@@ -8,7 +8,8 @@ const MAX_WIRE_INTEGER: u64 = 9_007_199_254_740_991;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode { Active, Draining, Suspended, Quarantined }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all="snake_case")]
 pub enum Operation { None, RefreshModels, RestartWorker }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

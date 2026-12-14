@@ -2641,6 +2641,35 @@ fn verified_idle_runtime_config_v177(
             model.acceleration.clone()))
 }
 
+fn controlled_restart_identity_v1(
+    config:&LlamaProcessConfig,model:&str,acceleration:&str,slots:u16,
+)->Result<String,String>{
+    let d=crate::core::signed_model_registry::signed_model_definition_v171(model)
+        .ok_or("maintenance_signed_definition_missing")?;
+    let filename=config.model_path.file_name().and_then(|v|v.to_str())
+        .ok_or("maintenance_model_filename_missing")?;
+    let artifact=d.artifacts.iter().find(|a|
+        a.artifact_role=="model"&&a.filename==filename)
+        .ok_or("maintenance_signed_artifact_missing")?;
+    if config.lora_adapter_path.is_some(){
+        return Err("maintenance_company_adapter_unsupported".into());
+    }
+    let runtime_sha=crate::core::certificate_match::sha256_file(&config.executable)?;
+    let projector_sha=config.vision_projector_path.as_ref()
+        .map(|p|crate::core::certificate_match::sha256_file(p))
+        .transpose()?;
+    let identity=json!({
+        "model":model,"artifactId":d.artifact_id,
+        "modelSha256":artifact.sha256,"quantization":d.quantization,
+        "runtimeSha256":runtime_sha,"acceleration":acceleration,
+        "slots":slots,"context":config.context_tokens,
+        "threads":config.threads,"gpuLayers":config.gpu_layers,
+        "projectorSha256":projector_sha
+    });
+    let raw=serde_json::to_vec(&identity).map_err(|_|"maintenance_identity_encode")?;
+    Ok(crate::core::node_control_wire_v1::digest(&raw))
+}
+
 fn prepare_idle_model_migration_v177(
     state: &NodeState,
     current: &str,
@@ -3392,6 +3421,11 @@ pub fn run_node_service(
     let mut controlled_outbox_cursor_v1=String::new();
     let mut last_control_report_revision_v1:Option<u64>=None;
     let mut next_control_start_v1=Instant::now();
+    let maintenance_journal_v1=if control_session_v1.is_some(){
+        Some(crate::core::idle_provisioning_v1::JournalStore::open(
+            &crate::adapters::app_data_dir().join("node-maintenance-v1"),&hardware)?)
+    }else{None};
+
 
 
 
@@ -3469,13 +3503,29 @@ pub fn run_node_service(
 
         // CONTROLLED_IDLE_RUNTIME_LIFECYCLE_V1
         if let Some((client,store))=control_session_v1.as_ref(){
-            use crate::core::node_control_v1::{self,Inputs,LocalIntent,Plan,Worker};
+            use crate::core::node_control_v1::{self,Inputs,LocalIntent,Mode,Operation,Plan,Worker};
+            use crate::core::idle_provisioning_v1::{Record,Stage};
             if queued_claimed_tasks_v1.is_empty(){
                 let running=controlled_local_running_v1(&stop);
                 let intent=if running {LocalIntent::Running}else{LocalIntent::UserStopped};
                 let wallet=public_wallet.wallet_address.to_ascii_lowercase();
                 let fresh=client.poll(store,&wallet,private_key.as_str(),
                     &auth.access_token,intent).ok();
+                let journal_store=maintenance_journal_v1.as_ref()
+                    .ok_or("maintenance_journal_missing")?;
+                let mut durable=journal_store.latest()?;
+                if let (Some(r),Some(f))=(durable.as_ref(),fresh.as_ref()){
+                    if r.incomplete() && f.snapshot.revision>=r.revision
+                        && f.snapshot.mode!=Mode::Active{
+                        journal_store.append(r.with_stage(Stage::Failed))?;
+                        durable=journal_store.latest()?;
+                        last_control_report_revision_v1=None;
+                        println!("INTERRUPTED_MAINTENANCE=FAILED");
+                    }
+                }
+                let policy_journal=durable.as_ref().map(Record::policy_journal);
+                let current_record=durable.as_ref().filter(|r|
+                    fresh.as_ref().is_some_and(|f|r.matches_command(&f.snapshot)));
                 let plan=node_control_v1::decide(Inputs{
                     hardware_id:&hardware,local_intent:intent,
                     verified_snapshot:fresh.as_ref().map(|f|&f.snapshot),
@@ -3484,14 +3534,26 @@ pub fn run_node_service(
                     worker:if _managed_llama.is_some()&&llama.is_some(){
                         Worker::ApprovedReady
                     }else{Worker::Stopped},
-                    active_attempts:0,journal:None,
+                    active_attempts:0,journal:policy_journal.as_ref(),
                 });
 
-                if plan==Plan::StartApprovedWorker && Instant::now()>=next_control_start_v1 {
+                let restart=plan==Plan::BeginMaintenance(Operation::RestartWorker)
+                    && active_company_runtime_v1.is_none()
+                    && !training_runtime_download_in_flight_v1.load(Ordering::Acquire);
+                let recover_completed=plan==Plan::AwaitVerifiedResume
+                    && _managed_llama.is_none()
+                    && current_record.is_some_and(|r|r.stage==Stage::Activated
+                        && r.operation==Operation::RestartWorker)
+                    && fresh.as_ref().is_some_and(|f|f.maintenance_granted());
+                if (plan==Plan::StartApprovedWorker||restart||recover_completed)
+                    && Instant::now()>=next_control_start_v1 {
                     next_control_start_v1=Instant::now()+Duration::from_secs(30);
                     let result=(||->Result<(),String>{
-                        let selected=active_selected_model.as_deref()
-                            .ok_or("controlled_certified_model_missing")?;
+                        let selected=if recover_completed{
+                            current_record.ok_or("maintenance_record_missing")?.target_model.clone()
+                        }else{
+                            active_selected_model.clone().ok_or("controlled_certified_model_missing")?
+                        };
                         let previous=crate::core::signed_model_registry::active_or_cached_model_registry_v171()
                             .ok_or("controlled_registry_missing")?;
                         let registry=crate::core::signed_model_registry::fetch_signed_model_registry_v171()?;
@@ -3502,32 +3564,92 @@ pub fn run_node_service(
                         }
                         crate::core::signed_model_registry::install_verified_model_registry_v171(registry);
                         let next_state=NodeState::detect();
-                        let (config,acceleration)=verified_idle_runtime_config_v177(&next_state,selected)?;
-                        let slots=certified_concurrency_for_model_v1(&next_state,selected);
+                        let (config,acceleration)=verified_idle_runtime_config_v177(&next_state,&selected)?;
+                        let slots=certified_concurrency_for_model_v1(&next_state,&selected);
                         let expected=&fresh.as_ref().ok_or("control_snapshot_missing")?.snapshot;
+                        let identity=if restart||recover_completed{
+                            Some(controlled_restart_identity_v1(&config,&selected,&acceleration,slots)?)
+                        }else{None};
+                        if restart||recover_completed{
+                            send_heartbeat(&http,&auth_client,&mut auth,
+                                &controlled_held_heartbeat_v1(&base_heartbeat))?;
+                        }
                         let before=client.poll(store,&wallet,private_key.as_str(),
                             &auth.access_token,LocalIntent::Running)?;
                         if &before.snapshot!=expected || !before.fresh()
                             || !controlled_local_running_v1(&stop){
                             return Err("control_changed_before_runtime_start".into());
                         }
+                        let mut command_record:Option<Record>=None;
+                        if restart||recover_completed{
+                            if !before.maintenance_granted(){
+                                return Err("maintenance_grant_required".into());
+                            }
+                            let identity=identity.ok_or("maintenance_identity_missing")?;
+                            if recover_completed{
+                                if current_record.map(|r|r.target_identity.as_str())!=Some(identity.as_str()){
+                                    return Err("maintenance_recovery_identity_changed".into());
+                                }
+                            }else{
+                                let record=Record{
+                                    hardware_id:hardware.clone(),
+                                    revision:before.snapshot.revision,
+                                    command_id:before.snapshot.command_id.clone().ok_or("command_id_missing")?,
+                                    target_model:selected.clone(),operation:Operation::RestartWorker,
+                                    target_identity:identity.clone(),
+                                    prior_identity:if _managed_llama.is_some(){Some(identity)}else{None},
+                                    stage:Stage::Started,
+                                };
+                                let model=base_heartbeat.model_id.as_deref().ok_or("maintenance_model_missing")?;
+                                let sha=base_heartbeat.metadata.runtime_sha256.as_deref()
+                                    .ok_or("maintenance_release_missing")?;
+                                journal_store.append(record.clone())?;
+                                client.report(store,&before,&wallet,private_key.as_str(),
+                                    &auth.access_token,LocalIntent::Running,"started",model,sha)?;
+                                journal_store.append(record.with_stage(Stage::Verified))?;
+                                journal_store.append(record.with_stage(Stage::Certified))?;
+                                if !before.fresh()||!controlled_local_running_v1(&stop){
+                                    return Err("maintenance_permission_expired".into());
+                                }
+                                llama=None;
+                                if let Some(runtime)=_managed_llama.as_mut(){
+                                    runtime.stop_verified_v1()?;
+                                }
+                                _managed_llama=None;
+                                command_record=Some(record);
+                            }
+                        }
                         let (runtime,local)=start_checked_idle_runtime_v177(&config,&acceleration,slots)?;
                         let mut heartbeat=ProductionHeartbeatV1::from_node_state(
                             &next_state,env!("CARGO_PKG_VERSION"),"laptop",&[]);
-                        let mut limit=apply_active_model_heartbeat_v1(&mut heartbeat,&next_state,selected)?;
+                        let mut limit=apply_active_model_heartbeat_v1(&mut heartbeat,&next_state,&selected)?;
                         if single_task_mode_v1 {limit=1;}
                         heartbeat.concurrency_limit=limit;
                         heartbeat.runtime_acceleration=acceleration.clone();
                         #[cfg(target_os="linux")]
                         crate::core::linux_update_v181::wait_for_activation_v181(
                             &http,&auth_client,&mut auth,&heartbeat,&stop)?;
+                        if restart||recover_completed{
+                            send_heartbeat(&http,&auth_client,&mut auth,
+                                &controlled_held_heartbeat_v1(&base_heartbeat))?;
+                        }
                         let after=client.poll(store,&wallet,private_key.as_str(),
                             &auth.access_token,LocalIntent::Running)?;
                         if &after.snapshot!=expected || !after.fresh()
                             || !controlled_local_running_v1(&stop){
                             return Err("control_changed_during_runtime_start".into());
                         }
-                        send_heartbeat(&http,&auth_client,&mut auth,&heartbeat)?;
+                        if restart||recover_completed{
+                            if !after.maintenance_granted(){
+                                return Err("maintenance_grant_changed".into());
+                            }
+                            if let Some(record)=command_record.as_ref(){
+                                journal_store.append(record.with_stage(Stage::Activated))?;
+                            }
+                        }else{
+                            send_heartbeat(&http,&auth_client,&mut auth,&heartbeat)?;
+                        }
+                        active_selected_model=Some(selected);
                         state=next_state;
                         runtime_acceleration=acceleration;
                         operational_limit_v1=limit;
@@ -3544,9 +3666,16 @@ pub fn run_node_service(
                         Ok(())=>{
                             println!("CONTROLLED_RUNTIME_RECOVERY=PASS");
                             last_idle_heartbeat=Instant::now();
+                            last_control_report_revision_v1=None;
                             continue;
                         }
-                        Err(_)=>println!("CONTROLLED_RUNTIME_RECOVERY=DEFERRED"),
+                        Err(_)=>{
+                            println!("CONTROLLED_RUNTIME_RECOVERY=DEFERRED");
+                            if restart||recover_completed{
+                                last_control_report_revision_v1=None;
+                                continue;
+                            }
+                        },
                     }
                 }
 
@@ -3555,9 +3684,20 @@ pub fn run_node_service(
                     last_control_report_revision_v1=None;
                 }else{
                     let was_owned=_managed_llama.is_some();
-                    let warm=plan==Plan::AwaitVerifiedResume
+                    let completed=current_record.is_some_and(|r|r.stage==Stage::Activated
+                        && active_selected_model.as_deref()==Some(r.target_model.as_str()));
+                    let failed=current_record.is_some_and(|r|
+                        matches!(r.stage,Stage::Failed|Stage::RolledBack));
+                    let no_operation=fresh.as_ref().is_some_and(|f|
+                        f.snapshot.operation==Operation::None);
+                    let pending_drain=fresh.as_ref().is_some_and(|f|
+                        f.snapshot.mode==Mode::Draining)
+                        && matches!(plan,Plan::BeginMaintenance(_)|Plan::AwaitMaintenanceGrant);
+                    let warm=!failed && ((plan==Plan::AwaitVerifiedResume
+                        && (completed||no_operation))||pending_drain)
                         && fresh.as_ref().is_some_and(|f|f.fresh())
                         && controlled_local_running_v1(&stop)
+                        && _managed_llama.is_some()
                         && llama.as_ref().is_some_and(|c|c.health_check().is_ok());
                     if !warm{
                         llama=None;
@@ -3577,9 +3717,17 @@ pub fn run_node_service(
                         if send_heartbeat(&http,&auth_client,&mut auth,&heartbeat).is_ok(){
                             if let (Some(f),Some(model),Some(sha))=(fresh.as_ref(),
                                 heartbeat.model_id.as_deref(),heartbeat.metadata.runtime_sha256.as_deref()){
-                                let outcome=if warm{"ready"}else{"received"};
-                                let _=client.report(store,f,&wallet,private_key.as_str(),
-                                    &auth.access_token,intent,outcome,model,sha);
+                                let outcome=if failed{Some("failed")}
+                                    else if completed&&warm{Some("succeeded")}
+                                    else if completed{None}
+                                    else if warm&&no_operation{Some("ready")}
+                                    else{Some("received")};
+                                if let Some(outcome)=outcome{
+                                    if client.report(store,f,&wallet,private_key.as_str(),
+                                        &auth.access_token,intent,outcome,model,sha).is_ok(){
+                                        println!("CONTROL_REPORT_ACK={outcome}");
+                                    }
+                                }
                             }
                         }
                     }
@@ -3656,7 +3804,7 @@ pub fn run_node_service(
         // HIVE_DEPLOYMENT_POLL_INTEGRATION_V1
         // Deployment only: do not advertise or claim Company Model
         // inference until dispatcher isolation is validated.
-        if queued_claimed_tasks_v1.is_empty()
+        if control_session_v1.is_none() && queued_claimed_tasks_v1.is_empty()
             && !stop.load(Ordering::Acquire)
             && crate::core::company_model_http::
                 company_model_node_enabled_v1()
@@ -3735,7 +3883,7 @@ pub fn run_node_service(
         // TRAINING_RUNTIME_AUTO_PROVISION_CANDIDATE_V1
         // Download runs on a background thread so inference polling remains
         // responsive. No executable is started or training capability added.
-        if queued_claimed_tasks_v1.is_empty()
+        if control_session_v1.is_none() && queued_claimed_tasks_v1.is_empty()
             && !stop.load(Ordering::Acquire)
             && last_training_runtime_artifact_poll_v1.elapsed()
                 >= Duration::from_secs(900)
@@ -3888,7 +4036,7 @@ pub fn run_node_service(
 
         if tasks_v1.is_empty() {
             #[cfg(target_os = "linux")]
-            if Instant::now() >= next_linux_update_check_v181
+            if control_session_v1.is_none() && Instant::now() >= next_linux_update_check_v181
                 && queued_claimed_tasks_v1.is_empty()
                 && !stop.load(Ordering::Acquire)
                 && !training_runtime_download_in_flight_v1.load(Ordering::Acquire)

@@ -53,17 +53,51 @@ pub struct Record{
     pub revision:u64,
     pub command_id:String,
     pub target_identity:String,
+    pub operation:super::node_control_v1::Operation,
+    pub target_model:String,
     pub prior_identity:Option<String>,
     pub stage:Stage,
 }
+impl Record {
+    pub fn with_stage(&self,stage:Stage)->Self {
+        Self{stage,..self.clone()}
+    }
+
+    pub fn incomplete(&self)->bool {
+        !terminal(self.stage)
+    }
+
+    pub fn matches_command(&self,s:&super::node_control_v1::Snapshot)->bool {
+        self.hardware_id==s.hardware_id && self.revision==s.revision
+            && s.command_id.as_deref()==Some(self.command_id.as_str())
+            && self.operation==s.operation
+    }
+
+    pub fn policy_journal(&self)->super::node_control_v1::Journal {
+        use super::node_control_v1::{Journal,Phase};
+        Journal{
+            hardware_id:self.hardware_id.clone(),revision:self.revision,
+            command_id:self.command_id.clone(),operation:self.operation,
+            phase:match self.stage {
+                Stage::Activated=>Phase::Succeeded,
+                Stage::Failed|Stage::RolledBack=>Phase::Failed,
+                _=>Phase::Started,
+            },
+        }
+    }
+}
+
 fn hex(s:&str,n:usize)->bool{s.len()==n&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 fn valid(r:&Record)->bool{
     hex(&r.hardware_id,64)&&hex(&r.command_id,32)&&r.revision>0&&r.revision<=9_007_199_254_740_991
+        &&r.operation!=super::node_control_v1::Operation::None
+        &&!r.target_model.is_empty()&&r.target_model.len()<=128
+        &&r.target_model.bytes().all(|b|b.is_ascii_alphanumeric()||b"._:/-".contains(&b))
         &&hex(&r.target_identity,64)&&r.prior_identity.as_deref().map_or(true,|s|hex(s,64))
 }
 fn same_command(a:&Record,b:&Record)->bool{
     a.hardware_id==b.hardware_id&&a.revision==b.revision&&a.command_id==b.command_id&&
-    a.target_identity==b.target_identity&&a.prior_identity==b.prior_identity
+    a.target_identity==b.target_identity&&a.prior_identity==b.prior_identity&&a.operation==b.operation&&a.target_model==b.target_model
 }
 fn advance(a:Stage,b:Stage)->bool{
     matches!((a,b),(Stage::Started,Stage::Verified)|(Stage::Started,Stage::Failed)|
@@ -174,7 +208,29 @@ mod tests{
         assert_eq!(decide(true,true,true,0,true,500,50,Some(&c),true),Work::RollbackApproved);
     }
     fn record()->Record{Record{hardware_id:"a".repeat(64),revision:4,command_id:"b".repeat(32),
-        target_identity:"c".repeat(64),prior_identity:Some("d".repeat(64)),stage:Stage::Started}}
+        operation:super::node_control_v1::Operation::RestartWorker,target_model:"qwen2.5:7b".into(),target_identity:"c".repeat(64),prior_identity:Some("d".repeat(64)),stage:Stage::Started}}
+    #[test]fn durable_restart_never_replays_as_new_work(){
+        use crate::core::node_control_v1::{self,Mode,Operation,Phase,Plan,Inputs,LocalIntent,Worker,Snapshot};
+        let r=record();
+        let snapshot=Snapshot{hardware_id:r.hardware_id.clone(),
+            revision:r.revision,lease_epoch:1,mode:Mode::Suspended,
+            operation:Operation::RestartWorker,command_id:Some(r.command_id.clone())};
+        assert!(r.matches_command(&snapshot));
+        for (stage,phase,expected) in [
+            (Stage::Started,Phase::Started,Plan::ReconcileMaintenance),
+            (Stage::Activated,Phase::Succeeded,Plan::AwaitVerifiedResume),
+            (Stage::Failed,Phase::Failed,Plan::AwaitVerifiedResume)
+        ]{
+            let j=r.with_stage(stage).policy_journal();
+            assert_eq!(j.phase,phase);
+            assert_eq!(node_control_v1::decide(Inputs{
+                hardware_id:&r.hardware_id,local_intent:LocalIntent::Running,
+                verified_snapshot:Some(&snapshot),control_fresh:true,
+                maintenance_granted:true,worker:Worker::Stopped,
+                active_attempts:0,journal:Some(&j)
+            }),expected);
+        }
+    }
     #[test]fn journal_survives_reopen_and_never_skips_stages(){
         let dir=std::env::temp_dir().join(format!("swarm-maintenance-{}",uuid::Uuid::new_v4()));
         let r=record();
