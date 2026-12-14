@@ -205,6 +205,7 @@ fn run() -> Result<(), String> {
         certified_sample.median_task_wall_time_ms as f64 / baseline.median_task_wall_time_ms as f64;
 
     let certificate = CapacityCertificateV1 {
+        native_fit_v1:None,
         certificate_version: "edgeswarm-capacity-certificate-v1".into(),
         certification_pack_id: report.certification_pack_id.clone(),
         installation_id: state.identity.installation_id.clone(),

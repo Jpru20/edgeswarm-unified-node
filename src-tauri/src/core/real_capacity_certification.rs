@@ -311,7 +311,15 @@ pub(crate) fn certify_model_path_guarded_v1(
     println!("MODEL_CAPABILITY={model_capability}");
     println!("GPU_LAYERS={}", runtime_config.gpu_layers);
 
-    let mut managed_runtime=if cancel.is_some(){
+    use crate::runtime::context_planner_v1 as context_fit;
+    let fit_floor=if cancel.is_some(){
+        crate::core::signed_model_registry::signed_model_definition_v171(&selected_model)
+            .as_ref().and_then(context_fit::native_fit_floor_v1)
+    }else{None};
+    let mut managed_runtime=if let Some(floor)=fit_floor{
+        crate::runtime::llama_process::ManagedLlamaProcess::start_context_fitted_v1(
+            &runtime_config,floor,&check)?
+    }else if cancel.is_some(){
         crate::runtime::llama_process::ManagedLlamaProcess::start_guarded_v1(
             &runtime_config,&check)?
     }else{
@@ -323,6 +331,19 @@ pub(crate) fn certify_model_path_guarded_v1(
     let runtime_acceleration =
         managed_runtime.acceleration().to_string();
     let runtime_base_url = managed_runtime.base_url().to_string();
+    let native_fit_v1=if let Some(floor)=fit_floor{
+        let evidence=context_fit::NativeFitEvidenceV1{
+            hardware_id:state.hardware_identity.hardware_id.clone(),
+            model_sha256:model_sha.clone(),
+            runtime_sha256:sha256_file_guarded_v1(managed_runtime.executable_path(),&check)?,
+            minimum_per_slot:floor,threads:runtime_config.threads,
+            gpu_layers:runtime_config.gpu_layers,
+            slots:context_fit::probe_slot_layout_v1(&runtime_base_url,&runtime_config.model_path)?,
+        };
+        if !evidence.valid(1){return Err("native_fit_context_floor_not_met".into());}
+        Some(evidence)
+    }else{None};
+
 
     let reported_slots =
         reported_runtime_slot_count_v1(
@@ -361,7 +382,7 @@ pub(crate) fn certify_model_path_guarded_v1(
     println!("LLAMA_BASE_URL={runtime_base_url}");
 
     println!("SELECTED_MODEL={selected_model}");
-    let mut executor = LlamaCppHttpExecutor::new_for_model(runtime_base_url, &selected_model)?;
+    let mut executor = LlamaCppHttpExecutor::new_for_model(runtime_base_url.clone(), &selected_model)?;
     executor.set_cancel_v1(cancel.clone());
 
     println!("REAL_CERTIFICATION_STARTED=true");
@@ -451,6 +472,7 @@ pub(crate) fn certify_model_path_guarded_v1(
         certified_sample.median_task_wall_time_ms as f64 / baseline.median_task_wall_time_ms as f64;
 
     let certificate = CapacityCertificateV1 {
+        native_fit_v1:native_fit_v1.clone(),
         certificate_version: "edgeswarm-capacity-certificate-v1".into(),
         certification_pack_id: report.certification_pack_id.clone(),
         installation_id: state.identity.installation_id.clone(),
@@ -461,7 +483,9 @@ pub(crate) fn certify_model_path_guarded_v1(
         runtime: "llama.cpp".into(),
         runtime_version,
         acceleration: runtime_acceleration,
-        benchmark_mode: "no_cache_prompt".into(),
+        benchmark_mode:if native_fit_v1.is_some(){
+            context_fit::FIT_BENCHMARK_MODE_V1.into()
+        }else{"no_cache_prompt".into()},
         capacity_policy_version: CAPACITY_POLICY_VERSION_V2.into(),
         output_limit_policy_version: OUTPUT_LIMIT_POLICY_VERSION.into(),
         tested_concurrency_levels: report.tested_concurrency_levels.clone(),
@@ -481,6 +505,15 @@ pub(crate) fn certify_model_path_guarded_v1(
     };
 
     check()?;
+    if let Some(fit)=certificate.native_fit_v1.as_ref(){
+        check()?;
+        let actual=context_fit::probe_slot_layout_v1(
+            &runtime_base_url,&runtime_config.model_path)?;
+        if actual!=fit.slots||!fit.valid(certificate.certified_concurrency){
+            return Err("native_fit_certification_layout_changed".into());
+        }
+        println!("NATIVE_CONTEXT_ALLOCATION_CERTIFIED={:?}",fit.slots);
+    }
     if cancel.is_some(){managed_runtime.stop_verified_v1()?;}
     check()?;
     let path = save_certificate(&certificate)?;

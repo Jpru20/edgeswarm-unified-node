@@ -166,10 +166,33 @@ impl ManagedLlamaProcess {
     }
 
     pub(crate) fn start_guarded_v1(config:&LlamaProcessConfig,
+        check:impl FnMut()->Result<(),String>)->Result<Self,String>{
+        Self::start_internal_v1(config,None,check)
+    }
+
+    pub(crate) fn start_context_fitted_v1(config:&LlamaProcessConfig,floor:u32,
+        check:impl FnMut()->Result<(),String>)->Result<Self,String>{
+        Self::start_internal_v1(config,Some(floor),check)
+    }
+
+    fn start_internal_v1(config:&LlamaProcessConfig,fit_floor:Option<u32>,
         mut check:impl FnMut()->Result<(),String>)->Result<Self,String>{
         check()?;
 
         validate_config(config)?;
+        let fit=if let Some(floor)=fit_floor{
+            if config.context_tokens!=0||config.lora_adapter_path.is_some()
+                ||config.vision_projector_path.is_some()||floor==0{
+                return Err("native_fit_launch_profile_invalid".into());
+            }
+            let ram=crate::core::hardware::HardwareInfo::detect();
+            let bytes=std::fs::metadata(&config.model_path).map_err(|e|e.to_string())?.len();
+            let (reserve,margin)=super::context_planner_v1::native_fit_memory_margin_v1(
+                ram.total_memory_bytes,ram.available_memory_bytes,bytes,
+                &runtime_acceleration_for_config_v1(config))?;
+            Some((floor,reserve,margin))
+        }else{None};
+
 
         ensure_managed_endpoint_available_v1(
             &config.host,
@@ -246,6 +269,12 @@ impl ManagedLlamaProcess {
             command.creation_flags(CREATE_NO_WINDOW);
         }
 
+        if let Some((floor,_,margin))=fit{
+            command.args(["--fit","on","--fit-ctx"])
+                .arg(floor.to_string()).arg("--fit-target")
+                .arg(margin.to_string());
+            println!("NATIVE_CONTEXT_FIT_REQUESTED floor={floor} margin_mib={margin}");
+        }
         check()?;
         let child = command
             .spawn()
@@ -263,6 +292,13 @@ impl ManagedLlamaProcess {
             return Err(error);
         }
 
+        if let Some((_,reserve,_))=fit{
+            check()?;
+            if crate::core::hardware::HardwareInfo::detect().available_memory_bytes<reserve{
+                managed.stop_verified_v1()?;
+                return Err("native_fit_post_start_memory_pressure".into());
+            }
+        }
         Ok(managed)
     }
 

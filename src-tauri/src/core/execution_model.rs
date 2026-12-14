@@ -370,6 +370,7 @@ mod tests {
         tier: u8,
     ) -> ModelState {
         ModelState {
+        native_fit_v1:None,
             selected_model: selected_model.into(),
             model_id: selected_model.into(),
             capability: capability.into(),
@@ -388,6 +389,7 @@ mod tests {
         tier: u8,
     ) -> ModelState {
         ModelState {
+        native_fit_v1:None,
             selected_model: selected_model.into(),
             model_id: selected_model.into(),
             capability: capability.into(),

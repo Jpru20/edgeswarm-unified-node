@@ -29,6 +29,12 @@ impl ManagedRuntimeV1 {
         }
     }
 
+    pub(crate) fn start_context_fitted_v1(config:&LlamaProcessConfig,floor:u32,
+        check:impl FnMut()->Result<(),String>)->Result<Self,String>{
+        ManagedLlamaProcess::start_context_fitted_v1(config,floor,check)
+            .map(Self::LlamaCpp)
+    }
+
     pub fn base_url(&self) -> &str {
         match self { Self::LlamaCpp(runtime) => runtime.base_url() }
     }

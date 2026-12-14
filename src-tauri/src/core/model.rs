@@ -13,4 +13,6 @@ pub struct ModelState {
     pub status: String,
     pub capacity_status: CapacityStatus,
     pub certified_concurrency: Option<u16>,
+    #[serde(skip_serializing)]
+    pub native_fit_v1:Option<crate::runtime::context_planner_v1::NativeFitEvidenceV1>,
 }

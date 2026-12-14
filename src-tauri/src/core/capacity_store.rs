@@ -34,11 +34,12 @@ pub fn certificate_path(
     }
 
     Ok(base.join(format!(
-        "{}-{}-{}-{}.json",
+        "{}-{}-{}-{}{}.json",
         safe_fragment(&certificate.model_id, 32),
         model_hash,
         safe_fragment(&certificate.runtime, 16),
-        runtime
+        runtime,
+        if certificate.native_fit_v1.is_some(){"-native-fit-v1"}else{""}
     )))
 }
 

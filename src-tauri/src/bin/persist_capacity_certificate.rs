@@ -106,6 +106,7 @@ fn main() {
     let baseline_tps = c1.aggregate_tokens_per_second;
 
     let certificate = CapacityCertificateV1 {
+        native_fit_v1:None,
         certificate_version:
             "edgeswarm-capacity-certificate-v1".into(),
         certification_pack_id:

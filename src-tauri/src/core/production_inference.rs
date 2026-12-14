@@ -337,27 +337,9 @@ fn apply_direct_reasoning_v180(body: &mut Value) {
 }
 
 fn live_slot_context_v1(props:&Value,slots:&Value)->Result<u32,String>{
-    let count=props["total_slots"].as_u64()
-        .filter(|n|(1..=1024).contains(n))
-        .ok_or("controlled_context_slot_count_missing")?;
-    let slots=slots.as_array()
-        .ok_or("controlled_context_slots_invalid")?;
-    if slots.len() as u64!=count{
-        return Err("controlled_context_slot_count_mismatch".into());
-    }
-    let mut ids=std::collections::HashSet::new();
-    let mut minimum=u32::MAX;
-    for slot in slots{
-        let id=slot["id"].as_u64().ok_or("controlled_context_slot_id_missing")?;
-        if !ids.insert(id){
-            return Err("controlled_context_duplicate_slot".into());
-        }
-        let capacity=slot["n_ctx"].as_u64()
-            .and_then(|n|u32::try_from(n).ok()).filter(|n|*n>0)
-            .ok_or("controlled_context_slot_capacity_missing")?;
-        minimum=minimum.min(capacity);
-    }
-    Ok(minimum)
+    crate::runtime::context_planner_v1::slot_layout_v1(props,slots)?
+        .iter().map(|(_,n)|*n).min()
+        .ok_or("controlled_context_slots_missing".into())
 }
 
 fn require_controlled_live_context_v1(

@@ -36,6 +36,8 @@ pub struct PerModelStateV1 {
     pub status: String,
     pub capacity_status: CapacityStatus,
     pub certified_concurrency: Option<u16>,
+    #[serde(skip_serializing)]
+    pub native_fit_v1:Option<crate::runtime::context_planner_v1::NativeFitEvidenceV1>,
     pub fingerprint_resolved: bool,
     pub fingerprint_cache_hit: Option<bool>,
     pub certificate_loaded: bool,
@@ -190,7 +192,14 @@ pub fn resolve_per_model_states(
     acceleration: &str,
 ) -> Result<Vec<PerModelStateV1>, String> {
     let runtime_version = resolve_runtime_version_v1(runtime_path)?;
-    let certificates = load_certificates();
+    let mut certificates=load_certificates();
+    certificates.retain(|c|match c.native_fit_v1.as_ref(){
+        Some(f)=>crate::core::controlled_execution_v1::enabled()
+            &&c.benchmark_mode==crate::runtime::context_planner_v1::FIT_BENCHMARK_MODE_V1
+            &&f.model_sha256==c.model_sha256&&f.valid(c.certified_concurrency),
+        None=>c.benchmark_mode=="no_cache_prompt",
+    });
+    certificates.sort_by_key(|c|c.native_fit_v1.is_none());
 
     let mut states = Vec::new();
 
@@ -198,6 +207,7 @@ pub fn resolve_per_model_states(
         let artifact_id = artifact_id(&model);
 
         let mut state = PerModelStateV1 {
+        native_fit_v1:None,
             selected_model: model.selected_model.clone(),
             artifact_id: artifact_id.clone(),
             artifact_path: model.path.to_string_lossy().to_string(),
@@ -322,7 +332,9 @@ pub fn resolve_per_model_states(
                 runtime_version: &certificate_runtime_version,
                 acceleration: certificate_acceleration,
                 certification_pack_id: certificate.certification_pack_id.as_str(),
-                benchmark_mode: "no_cache_prompt",
+                benchmark_mode:if certificate.native_fit_v1.is_some(){
+                    crate::runtime::context_planner_v1::FIT_BENCHMARK_MODE_V1
+                }else{"no_cache_prompt"},
                 capacity_policy_version: policy.capacity_policy_version,
                 output_limit_policy_version: OUTPUT_LIMIT_POLICY_VERSION,
             };
@@ -335,6 +347,7 @@ pub fn resolve_per_model_states(
                 state.status = "ready".into();
                 state.capacity_status = CapacityStatus::Certified;
                 state.certified_concurrency = Some(certificate.certified_concurrency);
+                state.native_fit_v1=certificate.native_fit_v1.clone();
 
                 break;
             }
@@ -383,6 +396,7 @@ impl From<&PerModelStateV1> for ModelState {
             status: state.status.clone(),
             capacity_status: state.capacity_status.clone(),
             certified_concurrency: state.certified_concurrency,
+            native_fit_v1:state.native_fit_v1.clone(),
         }
     }
 }

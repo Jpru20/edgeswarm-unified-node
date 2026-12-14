@@ -2893,7 +2893,8 @@ fn execute_controlled_model_refresh_v1(
     })?;
     journal.append(record.with_stage(Stage::Certified))?;
     let (runtime,local)=m.run(|cancel|{
-        start_checked_idle_runtime_guarded_v1(&config,&actual_acceleration,slots,
+        start_certified_controlled_runtime_v1(
+            &next_state,&selected,&config,&actual_acceleration,slots,
             ||if cancel.load(Ordering::Acquire){
                 Err("idle_activation_cancelled".into())
             }else{Ok(())})
@@ -2953,11 +2954,48 @@ fn start_checked_idle_runtime_v177(
     start_checked_idle_runtime_guarded_v1(config,acceleration,expected_slots,||Ok(()))
 }
 
+fn start_certified_controlled_runtime_v1(
+    state:&NodeState,selected:&str,config:&LlamaProcessConfig,
+    acceleration:&str,slots:u16,mut check:impl FnMut()->Result<(),String>,
+)->Result<(ManagedRuntimeV1,ProductionLlamaClient),String>{
+    use crate::runtime::context_planner_v1 as context_fit;
+    let model=state.models.iter().find(|m|m.selected_model==selected
+        &&m.capacity_status==crate::core::capacity::CapacityStatus::Certified)
+        .ok_or("controlled_runtime_certificate_missing")?;
+    let fit=model.native_fit_v1.as_ref();
+    if let Some(f)=fit{
+        let definition=crate::core::signed_model_registry::signed_model_definition_v171(selected)
+            .ok_or("native_fit_signed_definition_missing")?;
+        if !f.valid(slots)||f.hardware_id!=state.hardware_identity.hardware_id
+            ||f.threads!=config.threads||f.gpu_layers!=config.gpu_layers
+            ||context_fit::native_fit_floor_v1(&definition)!=Some(f.minimum_per_slot)
+            ||!definition.artifacts.iter().any(|a|a.artifact_role=="model"&&
+                a.sha256.eq_ignore_ascii_case(&f.model_sha256))
+            ||crate::core::certificate_match::sha256_file_guarded_v1(
+                &config.executable,&mut check)?!=f.runtime_sha256{
+            return Err("native_fit_certificate_identity_mismatch".into());
+        }
+    }
+    start_checked_idle_runtime_profile_v1(config,acceleration,slots,fit,check)
+}
+
 fn start_checked_idle_runtime_guarded_v1(
     config:&LlamaProcessConfig,acceleration:&str,expected_slots:u16,
     mut check:impl FnMut()->Result<(),String>,
 )->Result<(ManagedRuntimeV1,ProductionLlamaClient),String>{
-    let runtime=ManagedRuntimeV1::start_guarded_v1(Engine::LlamaCpp,config,&mut check)?;
+    start_checked_idle_runtime_profile_v1(config,acceleration,expected_slots,None,&mut check)
+}
+
+fn start_checked_idle_runtime_profile_v1(
+    config:&LlamaProcessConfig,acceleration:&str,expected_slots:u16,
+    fit:Option<&crate::runtime::context_planner_v1::NativeFitEvidenceV1>,
+    mut check:impl FnMut()->Result<(),String>,
+)->Result<(ManagedRuntimeV1,ProductionLlamaClient),String>{
+    let runtime=if let Some(f)=fit{
+        ManagedRuntimeV1::start_context_fitted_v1(config,f.minimum_per_slot,&mut check)?
+    }else{
+        ManagedRuntimeV1::start_guarded_v1(Engine::LlamaCpp,config,&mut check)?
+    };
     check()?;
     if runtime.acceleration() != acceleration {
         return Err("model_migration_acceleration_mismatch".into());
@@ -2979,6 +3017,14 @@ fn start_checked_idle_runtime_guarded_v1(
     if crate::core::real_capacity_certification::reported_runtime_slot_count_v1(&base)?
         < expected_slots {
         return Err("model_migration_runtime_slots_insufficient".into());
+    }
+    if let Some(f)=fit{
+        let actual=crate::runtime::context_planner_v1::probe_slot_layout_v1(
+            &base,&config.model_path)?;
+        if actual!=f.slots{
+            return Err("native_fit_runtime_requires_recertification".into());
+        }
+        println!("NATIVE_FIT_CERTIFIED_ALLOCATION=PASS");
     }
     check()?;
     Ok((runtime, llama))
@@ -3925,7 +3971,10 @@ pub fn run_node_service(
                                 command_record=Some(record);
                             }
                         }
-                        let (runtime,local)=start_checked_idle_runtime_v177(&config,&acceleration,slots)?;
+                        let (runtime,local)=start_certified_controlled_runtime_v1(
+                            &next_state,&selected,&config,&acceleration,slots,
+                            ||if controlled_local_running_v1(&stop){Ok(())}
+                                else{Err("controlled_runtime_local_stop".into())})?;
                         let mut heartbeat=ProductionHeartbeatV1::from_node_state(
                             &next_state,env!("CARGO_PKG_VERSION"),"laptop",&[]);
                         let mut limit=apply_active_model_heartbeat_v1(&mut heartbeat,&next_state,&selected)?;
@@ -4709,6 +4758,10 @@ pub fn run_node_service(
             );
 
             if switch_required_v1 {
+                if control_session_v1.is_some(){
+                    return Err("controlled_model_switch_requires_idle_maintenance".into());
+                }
+
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
                 note_retirement_activation_v177(batch_model_id_v1, &mut retirement_bookkeeping_ok_v177);
                 if env::var("EDGESWARM_LLAMA_BASE_URL")
@@ -5792,7 +5845,8 @@ mod idle_model_migration_tests_v177 {
     }
 
     fn certified() -> ModelState {
-        ModelState { selected_model:"fixture:7b".into(), model_id:"fixture-artifact".into(),
+        ModelState {
+        native_fit_v1:None, selected_model:"fixture:7b".into(), model_id:"fixture-artifact".into(),
             capability:"Neural-Inference-7B".into(), tier:3, runtime:"llama.cpp".into(),
             acceleration:"metal".into(), status:"ready".into(),
             capacity_status:CapacityStatus::Certified, certified_concurrency:Some(1) }

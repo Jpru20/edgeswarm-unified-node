@@ -58,6 +58,8 @@ pub struct CapacityCertificateV1 {
     pub runtime_version: String,
     pub acceleration: String,
     pub benchmark_mode: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub native_fit_v1:Option<crate::runtime::context_planner_v1::NativeFitEvidenceV1>,
     pub capacity_policy_version: String,
     #[serde(default = "default_output_limit_policy_version")]
     pub output_limit_policy_version: String,
