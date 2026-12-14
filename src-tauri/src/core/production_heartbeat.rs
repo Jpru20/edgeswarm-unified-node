@@ -16,6 +16,14 @@ use std::{
 };
 use sysinfo::Disks;
 
+fn node_owned_retrieval_advertise_v1(
+    version:&str,platform:&str,setting:Option<&str>,
+)->bool{
+    matches!(platform,"windows"|"macos"|"linux")
+        && (version=="1.8.0"||version==env!("CARGO_PKG_VERSION"))
+        && setting.map_or(matches!(platform,"windows"|"linux"),|v|v=="1")
+}
+
 fn unified_runtime_sha256_v1() -> Option<String> {
     let path = std::env::current_exe().ok()?;
     let bytes = fs::read(path).ok()?;
@@ -712,10 +720,9 @@ impl ProductionHeartbeatV1 {
             (*capability).to_string()
         })
         .chain(
-            if (app_version=="1.8.0" ||
-                (cfg!(target_os="linux") && app_version==env!("CARGO_PKG_VERSION"))) &&
-                std::env::var("SWARM_NODE_OWNED_RETRIEVAL_V1")
-                    .ok().as_deref().map_or(cfg!(any(target_os="windows", target_os="linux")), |v| v == "1") {
+            if node_owned_retrieval_advertise_v1(
+                app_version,std::env::consts::OS,
+                std::env::var("SWARM_NODE_OWNED_RETRIEVAL_V1").ok().as_deref()) {
                 Some("Web-Retrieval-Node-Owned-V1".to_string())
             } else {
                 None
@@ -942,5 +949,21 @@ impl ProductionHeartbeatV1 {
                 lora_training_v1,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod unified_retrieval_version_tests_v1{
+    use super::*;
+    #[test]
+    fn desktop_version_and_local_opt_in_are_preserved(){
+        let v=env!("CARGO_PKG_VERSION");
+        for os in ["windows","linux"]{
+            assert!(node_owned_retrieval_advertise_v1(v,os,None));
+            assert!(!node_owned_retrieval_advertise_v1(v,os,Some("0")));
+        }
+        assert!(!node_owned_retrieval_advertise_v1(v,"macos",None));
+        assert!(node_owned_retrieval_advertise_v1(v,"macos",Some("1")));
+        assert!(!node_owned_retrieval_advertise_v1("99.0.0","macos",Some("1")));
     }
 }

@@ -374,11 +374,16 @@ fn node_enabled(model: Option<&str>) -> bool {
 
 
 
+fn legacy_funding_metadata_version_v1(version:&str,macos:bool)->bool{
+    matches!(version,"1.7.6"|"1.7.7")
+        || (macos && (version=="1.8.0"||version==env!("CARGO_PKG_VERSION")))
+}
+
 pub(crate) fn runtime_context_metadata_v176(
     h: &crate::core::production_heartbeat::ProductionHeartbeatV1
 ) -> Option<Value> {
     if !cfg!(any(target_os="macos",target_os="windows",target_os="linux"))
-        || !matches!(h.app_version.as_str(),"1.7.6" | "1.7.7")
+        || !legacy_funding_metadata_version_v1(&h.app_version,cfg!(target_os="macos"))
         || h.status!="online" || h.model_status!="ready"
         || h.runtime.as_deref()!=Some("llama.cpp")
         || h.metadata.company_model_v1.ready
@@ -450,7 +455,7 @@ pub(crate) fn runtime_context_metadata_v176(
 
 pub(crate) fn heartbeat_metadata_v176(heartbeat: &crate::core::production_heartbeat::ProductionHeartbeatV1) -> Option<Value> {
     // Explicit local opt-in + actual runtime probe. Disabled by default, including release builds.
-    if !node_enabled(heartbeat.model_id.as_deref()) || !matches!(heartbeat.app_version.as_str(),"1.7.6" | "1.7.7") || heartbeat.status!="online" || heartbeat.model_status!="ready" ||
+    if !node_enabled(heartbeat.model_id.as_deref()) || !legacy_funding_metadata_version_v1(&heartbeat.app_version,cfg!(target_os="macos")) || heartbeat.status!="online" || heartbeat.model_status!="ready" ||
         !funding_model_supported_v177(heartbeat.model_id.as_deref()) ||
         (heartbeat.model_id.as_deref()==Some("lfm3:1.7b") &&
             heartbeat.metadata.runtime_context_v176.is_none()) ||
@@ -464,6 +469,15 @@ pub(crate) fn heartbeat_metadata_v176(heartbeat: &crate::core::production_heartb
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn macos_legacy_funding_metadata_version_parity(){
+        assert!(legacy_funding_metadata_version_v1("1.7.7",false));
+        assert!(legacy_funding_metadata_version_v1("1.8.0",true));
+        assert!(legacy_funding_metadata_version_v1(env!("CARGO_PKG_VERSION"),true));
+        assert!(!legacy_funding_metadata_version_v1("1.8.0",false));
+        assert!(!legacy_funding_metadata_version_v1("99.0.0",true));
+    }
+
     #[test]
     fn v177_lfm3_funding_remains_platform_and_runtime_gated() {
         assert_eq!(funding_opt_in_v176(Some("lfm3:1.7b"),None), cfg!(target_os="windows"));
