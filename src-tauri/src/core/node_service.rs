@@ -28,8 +28,9 @@ use crate::core::{
     },
     NodeState,
 };
+use crate::runtime::{managed_runtime_v1::ManagedRuntimeV1, multi_runtime_v1::Engine};
 use crate::runtime::llama_process::{
-    resolve_llama_server_path_v1, resolve_model_root_v1, resolve_cpu_llama_server_path_v1, runtime_acceleration_for_config_v1, LlamaProcessConfig, ManagedLlamaProcess,
+    resolve_llama_server_path_v1, resolve_model_root_v1, resolve_cpu_llama_server_path_v1, runtime_acceleration_for_config_v1, LlamaProcessConfig,
 };
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
@@ -2347,7 +2348,7 @@ fn run_capacity_test_at_idle_v1(
     active_selected_model: &Option<String>,
     runtime_acceleration: &mut String,
     base_heartbeat: &mut ProductionHeartbeatV1,
-    managed_llama: &mut Option<ManagedLlamaProcess>,
+    managed_llama: &mut Option<ManagedRuntimeV1>,
     llama: &mut Option<ProductionLlamaClient>,
     operational_limit: &mut u16,
     single_task_mode_v1: bool,
@@ -2461,7 +2462,7 @@ fn run_capacity_test_at_idle_v1(
         })?;
 
     let runtime_v1 =
-        ManagedLlamaProcess::start(&config_v1)
+        ManagedRuntimeV1::start(Engine::LlamaCpp, &config_v1)
             .map_err(|error| {
                 format!(
                     "capacity_test_runtime_restore_start_failed:{error}"
@@ -2644,8 +2645,8 @@ fn start_checked_idle_runtime_v177(
     config: &LlamaProcessConfig,
     acceleration: &str,
     expected_slots: u16,
-) -> Result<(ManagedLlamaProcess, ProductionLlamaClient), String> {
-    let runtime = ManagedLlamaProcess::start(config)?;
+) -> Result<(ManagedRuntimeV1, ProductionLlamaClient), String> {
+    let runtime = ManagedRuntimeV1::start(Engine::LlamaCpp, config)?;
     if runtime.acceleration() != acceleration {
         return Err("model_migration_acceleration_mismatch".into());
     }
@@ -2679,7 +2680,7 @@ fn retire_idle_model_v177(
     registry: &crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
     state: &NodeState,
     active: &str,
-    runtime: &ManagedLlamaProcess,
+    runtime: &ManagedRuntimeV1,
     llama: &ProductionLlamaClient,
     heartbeat: &mut ProductionHeartbeatV1,
     http: &Client,
@@ -2774,7 +2775,7 @@ fn retire_idle_model_v177(
     registry: &crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
     state: &NodeState,
     active: &str,
-    runtime: &ManagedLlamaProcess,
+    runtime: &ManagedRuntimeV1,
     llama: &ProductionLlamaClient,
     heartbeat: &mut ProductionHeartbeatV1,
     http: &Client,
@@ -3189,7 +3190,7 @@ pub fn run_node_service(
 
     let mut poll_capabilities = base_heartbeat.capabilities.clone();
 
-    let mut _managed_llama: Option<ManagedLlamaProcess> = None;
+    let mut _managed_llama: Option<ManagedRuntimeV1> = None;
 
     // HIVE_DISPATCHER_RUNTIME_ISOLATION_V1
     // None is the clean base runtime. Some is an exact Company LoRA.
@@ -3219,7 +3220,7 @@ pub fn run_node_service(
                     )?;
 
                 let runtime =
-                    ManagedLlamaProcess::start(&config)?;
+                    ManagedRuntimeV1::start(Engine::LlamaCpp, &config)?;
 
                 runtime_acceleration =
                     runtime.acceleration().to_string();
@@ -4102,7 +4103,7 @@ pub fn run_node_service(
                 }
 
                 let runtime_v1 =
-                    ManagedLlamaProcess::start(&config_v1)?;
+                    ManagedRuntimeV1::start(Engine::LlamaCpp, &config_v1)?;
 
                 runtime_acceleration =
                     runtime_v1.acceleration().to_string();

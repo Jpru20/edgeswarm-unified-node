@@ -36,7 +36,11 @@ fn mock_request(mut stream:TcpStream,wrong:bool)->Result<(),String>{
     let mut body=vec![0;length];
     reader.read_exact(&mut body).map_err(|e|e.to_string())?;
     drop(reader);
-    let (mime,answer)=if method.starts_with("GET /v1/models "){
+    let (mime,answer)=if method.starts_with("GET /health "){
+        ("application/json",json!({"status":"ok"}).to_string())
+    }else if method.starts_with("GET /props "){
+        ("application/json",json!({}).to_string())
+    }else if method.starts_with("GET /v1/models "){
         ("application/json",json!({"data":[{"id":if wrong{"wrong-model"}else{"giztest"}}]}).to_string())
     }else if method.starts_with("POST /v1/chat/completions "){
         let v:Value=serde_json::from_slice(&body).map_err(|e|e.to_string())?;
@@ -88,6 +92,7 @@ fn selftest()->Result<(),String>{
     expect_answer(&restarted.complete_smoke()?)?;
     restarted.stop()?;
     println!("MANAGED_MOCK_RUNTIME=PASS");
+    production_owner_selftest(exe.clone())?;
     signed_control_selftest(exe)?;
     Ok(())
 }
@@ -209,6 +214,12 @@ fn run()->Result<(),String>{
     let a:Vec<String>=env::args().skip(1).collect();
     match a.as_slice(){
         [s] if s=="--selftest"=>selftest(),
+        args if args.first().map(String::as_str)==Some("--cache-ram")=>{
+            let port=args.windows(2).find(|p|p[0]=="--port")
+                .ok_or("mock_llama_port_missing")?[1].parse()
+                .map_err(|_|"invalid_mock_llama_port")?;
+            mock(port,false)
+        },
         [s] if s=="--a5-crash-selftest"=>edgeswarm_unified_node_lib::core::controlled_crash_probe_v1::selftest(),
         [s,mode,root,port] if s=="--a5-crash-child"=>edgeswarm_unified_node_lib::core::controlled_crash_probe_v1::child(
             mode,std::path::Path::new(root),port.parse().map_err(|_|"invalid_fixture_port")?),
@@ -220,4 +231,36 @@ fn run()->Result<(),String>{
 }
 fn main(){
     if let Err(e)=run(){eprintln!("RUNTIME_PROBE=FAIL {e}");std::process::exit(1);}
+}
+
+fn production_owner_selftest(exe:PathBuf)->Result<(),String>{
+    use edgeswarm_unified_node_lib::runtime::{
+        managed_runtime_v1::ManagedRuntimeV1,
+        llama_process::LlamaProcessConfig, multi_runtime_v1::Engine,
+    };
+    use edgeswarm_unified_node_lib::core::production_inference::ProductionLlamaClient;
+    let port=free_port()?;
+    let config=LlamaProcessConfig{
+        executable:exe.clone(), model_path:exe,
+        lora_adapter_path:None, vision_projector_path:None,
+        host:"127.0.0.1".into(),port,context_tokens:0,
+        threads:1,gpu_layers:0,startup_timeout:Duration::from_secs(8),
+    };
+    for engine in [Engine::Zinc,Engine::GizInfer]{
+        if ManagedRuntimeV1::start(engine,&config).err().as_deref()
+            !=Some("production_runtime_not_certified"){
+            return Err("uncertified_production_engine_gate_failed".into());
+        }
+    }
+    for _ in 0..2 {
+        let mut runtime=ManagedRuntimeV1::start(Engine::LlamaCpp,&config)?;
+        ProductionLlamaClient::new(runtime.base_url().to_string())?.health_check()?;
+        if runtime.observed_exit_v1()?.is_some() || runtime.acceleration()!="cpu"{
+            return Err("production_runtime_identity_or_health_failed".into());
+        }
+        drop(runtime);
+    }
+    println!("PRODUCTION_RUNTIME_OWNER_RESTART=PASS");
+    println!("UNCERTIFIED_ENGINE_ADMISSION=PASS");
+    Ok(())
 }
