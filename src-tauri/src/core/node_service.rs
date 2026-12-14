@@ -2689,6 +2689,19 @@ impl ControlledModelMaintenanceV1<'_>{
     }
 }
 
+fn controlled_refresh_dispatch_auth_v1(
+    auth:&mut crate::core::production_task_http::LocalAuth
+)->bool{
+    match read_auth(){
+        Ok(next) if next.provider_email==auth.provider_email
+            && !next.access_token.is_empty()=>{
+            *auth=next;
+            true
+        }
+        _=>false,
+    }
+}
+
 fn controlled_local_running_v1(stop:&AtomicBool)->bool {
     use crate::core::desired_state::{effective_desired_node_state_v1,DesiredNodeStateV1};
     !stop.load(Ordering::Acquire)
@@ -5040,7 +5053,9 @@ pub fn run_node_service(
                 llama.clone();
 
             let auth_v1 =
-                read_auth()?;
+                if control_session_v1.is_some(){
+                    auth.clone()
+                }else{read_auth()?};
 
             let wallet_v1 =
                 public_wallet.wallet_address.clone();
@@ -5122,16 +5137,18 @@ pub fn run_node_service(
         }
 
         while !active_worker_ids_v1.is_empty() {
-            let (
-                completed_task_id_v1,
-                completed_outcome_v1
-            ) = completion_rx_v1
-                .recv()
-                .map_err(|_| {
-                    "task_worker_completion_channel_closed"
-                        .to_string()
-                })?;
-
+            let completion=if control_session_v1.is_some(){
+                match completion_rx_v1.recv_timeout(Duration::from_secs(5)){
+                    Ok(result)=>Some(result),
+                    Err(mpsc::RecvTimeoutError::Timeout)=>None,
+                    Err(mpsc::RecvTimeoutError::Disconnected)=>
+                        return Err("task_worker_completion_channel_closed".into()),
+                }
+            }else{
+                Some(completion_rx_v1.recv()
+                    .map_err(|_|"task_worker_completion_channel_closed".to_string())?)
+            };
+            if let Some((completed_task_id_v1,completed_outcome_v1))=completion{
             active_worker_ids_v1.retain(
                 |task_id_v1|
                     task_id_v1 !=
@@ -5153,7 +5170,7 @@ pub fn run_node_service(
                     }
                 };
 
-            auth = read_auth()?;
+            if control_session_v1.is_none(){auth=read_auth()?;}
 
             println!(
                 "TASK_WORKER_COMPLETED={}",
@@ -5403,14 +5420,31 @@ pub fn run_node_service(
                 }
             }
 
+            }
+
+            if control_session_v1.is_some(){
+                if active_worker_ids_v1.is_empty(){break;}
+                if !controlled_refresh_dispatch_auth_v1(&mut auth){
+                    println!("CONTROLLED_REFILL=AUTH_HELD");
+                    continue;
+                }
+            }
+
             // Heartbeat immediately reflects the slot that just finished.
-            let mut active_snapshot_v1 =
+            let mut active_snapshot_v1=if control_session_v1.is_some(){
+                let mut h=base_heartbeat.clone();
+                h.current_task_ids=active_worker_ids_v1.clone();
+                h
+            }else{
                 ProductionHeartbeatV1::from_node_state(
                     &state,
                     env!("CARGO_PKG_VERSION"),
                     "laptop",
                     &active_worker_ids_v1,
-                );
+                )
+            };
+            if control_session_v1.is_none(){
+
 
             if let Some(selected_model_v1) =
                 active_selected_model.as_deref()
@@ -5426,15 +5460,19 @@ pub fn run_node_service(
                     runtime_acceleration.clone();
             }
 
+            }
+
             active_snapshot_v1.concurrency_limit =
                 operational_limit_v1;
 
-            send_heartbeat(
-                &http,
-                &auth_client,
-                &mut auth,
-                &active_snapshot_v1,
-            )?;
+            if let Err(error)=send_heartbeat(
+                &http,&auth_client,&mut auth,&active_snapshot_v1){
+                if control_session_v1.is_some(){
+                    println!("CONTROLLED_ACTIVE_HEARTBEAT=HELD");
+                    continue;
+                }
+                return Err(error);
+            }
 
             if stop.load(Ordering::Acquire)
                 || single_task_mode_v1
@@ -5491,8 +5529,11 @@ pub fn run_node_service(
                         continue;
                     }
 
-                    Err(error_v1) =>
-                        return Err(error_v1),
+                    Err(_) if control_session_v1.is_some()=>{
+                        println!("CONTROLLED_REFILL=TRANSPORT_HELD");
+                        continue;
+                    }
+                    Err(error_v1) => return Err(error_v1),
                 };
 
             if refill_poll_v1.blocked {
@@ -5660,7 +5701,9 @@ pub fn run_node_service(
                     llama.clone();
 
                 let auth_v1 =
-                    read_auth()?;
+                    if control_session_v1.is_some(){
+                    auth.clone()
+                }else{read_auth()?};
 
                 let wallet_v1 =
                     public_wallet.wallet_address.clone();
@@ -5745,13 +5788,20 @@ pub fn run_node_service(
                 );
             }
 
-            let mut refill_snapshot_v1 =
+            let mut refill_snapshot_v1=if control_session_v1.is_some(){
+                let mut h=base_heartbeat.clone();
+                h.current_task_ids=active_worker_ids_v1.clone();
+                h
+            }else{
                 ProductionHeartbeatV1::from_node_state(
                     &state,
                     env!("CARGO_PKG_VERSION"),
                     "laptop",
                     &active_worker_ids_v1,
-                );
+                )
+            };
+            if control_session_v1.is_none(){
+
 
             if let Some(selected_model_v1) =
                 active_selected_model.as_deref()
@@ -5767,15 +5817,51 @@ pub fn run_node_service(
                     runtime_acceleration.clone();
             }
 
+            }
+
             refill_snapshot_v1.concurrency_limit =
                 operational_limit_v1;
 
-            send_heartbeat(
-                &http,
-                &auth_client,
-                &mut auth,
-                &refill_snapshot_v1,
-            )?;
+            if let Err(error)=send_heartbeat(
+                &http,&auth_client,&mut auth,&refill_snapshot_v1){
+                if control_session_v1.is_some(){
+                    println!("CONTROLLED_ACTIVE_HEARTBEAT=HELD");
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+
+        if let Some((client,store))=control_session_v1.as_ref(){
+            use crate::core::node_control_v1::{LocalIntent,Mode};
+            let fresh=if controlled_local_running_v1(&stop)
+                && controlled_refresh_dispatch_auth_v1(&mut auth){
+                client.poll(store,&public_wallet.wallet_address.to_ascii_lowercase(),
+                    private_key.as_str(),&auth.access_token,LocalIntent::Running).ok()
+            }else{None};
+            let active=!single_task_mode_v1 && fresh.as_ref().is_some_and(|f|
+                f.fresh()&&f.snapshot.mode==Mode::Active)
+                &&controlled_local_running_v1(&stop);
+            let mut cleared=if active{
+                base_heartbeat.clone()
+            }else{
+                llama=None;
+                if let Some(runtime)=_managed_llama.as_mut(){
+                    runtime.stop_verified_v1()?;
+                }
+                _managed_llama=None;
+                println!("CONTROLLED_DRAIN_RUNTIME_OFFLINE=PASS");
+                controlled_held_heartbeat_v1(&base_heartbeat)
+            };
+            cleared.current_task_ids.clear();
+            let sent=send_heartbeat(&http,&auth_client,&mut auth,&cleared).is_ok();
+            println!("CONTROLLED_FINAL_HEARTBEAT_SENT={sent}");
+            last_idle_heartbeat=Instant::now();
+            if single_task_mode_v1||!controlled_local_running_v1(&stop){
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+            continue;
         }
 
         auth = read_auth()?;
