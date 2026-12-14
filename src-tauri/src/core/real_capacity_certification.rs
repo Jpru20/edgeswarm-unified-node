@@ -539,3 +539,45 @@ pub(crate) fn certify_model_path_guarded_v1(
 
     Ok(())
 }
+
+pub(crate) fn qualify_owned_engine_v190(
+    runtime:&crate::runtime::managed_runtime_v1::ManagedRuntimeV1,
+    cancel:&AtomicBool,
+)->Result<(),String>{
+    use crate::core::production_inference::ProductionLlamaClient;
+    let (context,maximum)=runtime.limits_v190()
+        .ok_or("engine_qualification_limits_missing")?;
+    let client=ProductionLlamaClient::new_owned_v190(runtime)?;
+    client.health_check()?;
+    let cases=[
+        ("Calculate 17 times 3. Return only the integer.","51"),
+        ("A customer says their payment was charged twice. Classify the issue as BILLING or TECHNICAL. Return only the category.","BILLING"),
+        ("Classify this review as POSITIVE or NEGATIVE: The product is excellent and works perfectly. Return only the category.","POSITIVE"),
+        ("Three items cost 12 dollars each. Return only the total integer amount.","36"),
+        ("Extract the order reference from this sentence: Your order SWARM-4821 has shipped. Return only the reference.","SWARM-4821"),
+        ("A meeting moves from Monday to Wednesday. Return only the new weekday in English.","Wednesday"),
+    ];
+    for (i,(prompt,expected)) in cases.iter().enumerate(){
+        if cancel.load(Ordering::Acquire){
+            return Err("engine_qualification_cancelled".into());
+        }
+        let mut streamed=String::new();
+        let result=client.execute_customer_controlled_v1(
+            prompt,prompt,Some(u64::from(maximum)),Some(120_000),
+            &mut |chunk|streamed.push_str(chunk),cancel)?;
+        let answer:Value=serde_json::from_str(&result.ai_output)
+            .map_err(|_|"engine_qualification_output_invalid")?;
+        if answer["response"].as_str().map(str::trim)!=Some(*expected)
+            ||streamed.trim()!=*expected
+            ||result.token_count_method!="runtime-reported"
+            ||result.input_tokens==0||result.output_tokens==0
+            ||result.output_tokens>u64::from(maximum)
+            ||result.input_tokens.saturating_add(result.output_tokens)>u64::from(context)
+            ||result.finish_reason.as_deref()!=Some("stop"){
+            return Err(format!("engine_qualification_case_failed:{}",i+1));
+        }
+        println!("ENGINE_QUALIFICATION_CASE={}|PASS",i+1);
+    }
+    println!("ENGINE_BOUNDED_TEXT_QUALIFICATION=PASS");
+    Ok(())
+}

@@ -21,10 +21,16 @@ impl ManagedRuntimeV1 {
     pub(crate) fn start_approved_engine_v190(
         rec:&crate::core::model_provisioning::ModelRecommendationV1,
         registry:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
-        port:u16,threads:u32,mut check:impl FnMut()->Result<(),String>,
+        port:u16,threads:u32,
+        cancel:&std::sync::atomic::AtomicBool,
     )->Result<Self,String>{
         use super::multi_runtime_v1::{CandidateModel,LaunchInputs};
         use crate::core::model_provisioning as provisioning;
+        let mut check=||{
+            if cancel.load(std::sync::atomic::Ordering::Acquire){
+                Err("engine_activation_cancelled".into())
+            }else{Ok(())}
+        };
         check()?;
         let profile=provisioning::approved_engine_profile_v190(rec,registry)?;
         let engine=profile.validate()?;
@@ -56,8 +62,28 @@ impl ManagedRuntimeV1 {
         check()?;
         provisioning::approved_engine_profile_v190(rec,registry)?;
         profile.require_resources()?;
-        Self::start_candidate_owned_v190(
-            engine,plan,std::time::Duration::from_secs(300),check)
+        let mut runtime=Self::start_candidate_owned_v190(
+            engine,plan,std::time::Duration::from_secs(300),check)?;
+        match &mut runtime{
+            Self::Zinc(r)|Self::GizInfer(r)=>{
+                r.limits_v190=Some((profile.context_tokens,profile.max_output_tokens));
+            }
+            _=>return Err("engine_profile_owner_mismatch".into()),
+        }
+        if let Err(error)=crate::core::real_capacity_certification::
+            qualify_owned_engine_v190(&runtime,cancel){
+            runtime.stop_verified_v1()?;
+            return Err(error);
+        }
+        check()?;
+        Ok(runtime)
+    }
+
+    pub(crate) fn limits_v190(&self)->Option<(u32,u32)>{
+        match self{
+            Self::Zinc(r)|Self::GizInfer(r)=>r.limits_v190,
+            Self::LlamaCpp(_)=>None,
+        }
     }
 
     pub(crate) fn engine_v190(&self)->Engine{

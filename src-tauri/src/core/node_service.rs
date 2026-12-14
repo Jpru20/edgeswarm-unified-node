@@ -1,3 +1,7 @@
+#[cfg(target_os="linux")]
+#[path="node_service_engine_v190.rs"]
+mod engine_v190;
+
 use crate::core::{
     auth_client::SupabaseAuthClient,
     backend_client::DEFAULT_BACKEND_URL,
@@ -1062,6 +1066,9 @@ fn model_recommendation_payload_v1(state: &NodeState) -> Value {
                     bytes / 1024 / 1024
                 }),
         "appVersion": env!("CARGO_PKG_VERSION"),
+        "supportsSignedEngineProfilesV190":
+            cfg!(all(target_os="linux",target_arch="x86_64"))
+            &&crate::core::controlled_execution_v1::enabled(),
         "supportsPreferredModelRegistryV20261102":
             true,
         "llamaRuntimeBuild":
@@ -2611,6 +2618,30 @@ fn compatible_registry_refresh_v177(
         })
 }
 
+fn compatible_runtime_registry_v190(
+    previous:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
+    fresh:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
+    models:&[crate::core::model::ModelState],
+)->bool{
+    let legacy=models.iter().filter(|m|m.runtime=="llama.cpp")
+        .cloned().collect::<Vec<_>>();
+    compatible_registry_refresh_v177(&previous.payload.models,
+        &fresh.payload.models,&legacy)
+        &&models.iter().filter(|m|m.runtime!="llama.cpp"
+            &&m.status=="ready"
+            &&m.capacity_status==crate::core::capacity::CapacityStatus::Certified)
+        .all(|m|{
+            let old=previous.payload.engine_profiles_v190.iter()
+                .find(|p|p.selected_model==m.selected_model);
+            let new=fresh.payload.engine_profiles_v190.iter()
+                .find(|p|p.selected_model==m.selected_model);
+            old==new&&new.is_some_and(|p|
+                p.engine==m.runtime&&p.artifact_id==m.model_id
+                &&p.capability==m.capability
+                &&p.require_production_v190().is_ok())
+        })
+}
+
 struct IdleModelMigrationV177 {
     target: String,
     target_config: LlamaProcessConfig,
@@ -2670,6 +2701,11 @@ struct ControlledModelMaintenanceV1<'a>{
 
 impl ControlledModelMaintenanceV1<'_>{
     fn renew(&mut self)->Result<crate::core::node_control_client_v1::FreshControl,String>{
+        self.renew_start_v190(true)
+    }
+
+    fn renew_start_v190(&mut self,maintenance:bool)
+        ->Result<crate::core::node_control_client_v1::FreshControl,String>{
         use crate::core::node_control_v1::LocalIntent;
         if !controlled_local_running_v1(self.stop){
             return Err("maintenance_local_stop".into());
@@ -2679,7 +2715,9 @@ impl ControlledModelMaintenanceV1<'_>{
         send_heartbeat(&self.http,self.auth_client,self.auth,&self.held)?;
         let fresh=self.client.poll(self.store,self.wallet,self.key,
             &self.auth.access_token,LocalIntent::Running)?;
-        if fresh.snapshot!=self.expected||!fresh.maintenance_granted()
+        if fresh.snapshot!=self.expected||!fresh.fresh()
+            ||(maintenance&&!fresh.maintenance_granted())
+            ||(!maintenance&&fresh.snapshot.mode!=crate::core::node_control_v1::Mode::Active)
             ||!controlled_local_running_v1(self.stop){
             return Err("maintenance_authorization_changed".into());
         }
@@ -2693,6 +2731,15 @@ impl ControlledModelMaintenanceV1<'_>{
         monitor_maintenance_job_v1(Duration::from_secs(5),
             ||controlled_local_running_v1(stop),
             ||self.renew().map(|_|()),work)
+    }
+
+    fn run_start_v190<T:Send>(&mut self,maintenance:bool,
+        work:impl FnOnce(Arc<AtomicBool>)->Result<T,String>+Send,
+    )->Result<T,String>{
+        let stop=self.stop;
+        monitor_maintenance_job_v1(Duration::from_secs(5),
+            ||controlled_local_running_v1(stop),
+            ||self.renew_start_v190(maintenance).map(|_|()),work)
     }
 
     fn started(&mut self)->Result<(),String>{
@@ -2827,8 +2874,7 @@ fn check_refresh_registry_v1(
     target:&crate::core::signed_model_registry::SignedModelDefinitionV1,
 )->Result<(),String>{
     if fresh.payload.issued_at_unix<previous.payload.issued_at_unix
-        || !compatible_registry_refresh_v177(&previous.payload.models,
-            &fresh.payload.models,&state.models){
+        || !compatible_runtime_registry_v190(&previous,&fresh,&state.models){
         return Err("idle_registry_changed".into());
     }
     let next=fresh.payload.models.iter().find(|d|d.selected_model==target.selected_model)
@@ -2861,15 +2907,30 @@ fn controlled_periodic_model_upgrade_v1(
         .ok_or("periodic_previous_registry_missing")?;
     let fresh=registry::fetch_signed_model_registry_v171()?;
     if fresh.payload.issued_at_unix<previous.payload.issued_at_unix
-        ||!compatible_registry_refresh_v177(&previous.payload.models,
-            &fresh.payload.models,&state.models){
+        ||!compatible_runtime_registry_v190(&previous,&fresh,&state.models){
         return Err("periodic_registry_recertification_required".into());
     }
     let recommendation=fetch_model_recommendation_v1(
         "https://api.edgeswarm.io",&model_recommendation_payload_v1(state))?;
-    let (target,package)=provisioning::select_idle_refresh_target_v1(
-        &recommendation,&fresh,current,state.hardware.total_memory_bytes)?;
-    let upgrade=target.selected_model!=current&&package.is_some();
+    #[cfg(target_os="linux")]
+    if matches!(recommendation.runtime.as_str(),"zinc"|"gizinfer"){
+        let p=provisioning::approved_engine_profile_v190(&recommendation,&fresh)?;
+        p.require_production_v190()?;
+        let upgrade=p.selected_model!=current
+            &&state.hardware.total_memory_bytes>=p.min_available_ram_bytes;
+        registry::install_verified_model_registry_v171(fresh);
+        return Ok(upgrade);
+    }
+    let returning_from_engine=fresh.payload.engine_profiles_v190.iter()
+        .any(|p|p.selected_model==current);
+    let (target,package)=if returning_from_engine{
+        provisioning::select_legacy_return_target_v190(
+            &recommendation,&fresh,state)?
+    }else{
+        provisioning::select_idle_refresh_target_v1(
+            &recommendation,&fresh,current,state.hardware.total_memory_bytes)?
+    };
+    let upgrade=target.selected_model!=current&&(returning_from_engine||package.is_some());
     registry::install_verified_model_registry_v171(fresh);
     Ok(upgrade)
 }
@@ -2890,19 +2951,34 @@ fn execute_controlled_model_refresh_v1(
         .ok_or("idle_previous_registry_missing")?;
     let signed=m.run(|_|registry::fetch_signed_model_registry_v171())?;
     if signed.payload.issued_at_unix<previous.payload.issued_at_unix
-        || !compatible_registry_refresh_v177(&previous.payload.models,
-            &signed.payload.models,&state.models){
+        || !compatible_runtime_registry_v190(&previous,&signed,&state.models){
         return Err("idle_existing_definitions_changed".into());
     }
     let ram=state.hardware.total_memory_bytes;
     let payload=model_recommendation_payload_v1(state);
     let recommendation=m.run(|_|fetch_model_recommendation_v1(
         "https://api.edgeswarm.io",&payload))?;
-    let (target,package)=provisioning::select_idle_refresh_target_v1(
-        &recommendation,&signed,current,ram)?;
+    #[cfg(target_os="linux")]
+    if matches!(recommendation.runtime.as_str(),"zinc"|"gizinfer"){
+        return engine_v190::refresh(m,journal,state,current,managed,local,
+            &signed,&recommendation);
+    }
+    let returning_from_engine=signed.payload.engine_profiles_v190.iter()
+        .any(|p|p.selected_model==current);
+    let (target,package)=if returning_from_engine{
+        provisioning::select_legacy_return_target_v190(
+            &recommendation,&signed,state)?
+    }else{
+        provisioning::select_idle_refresh_target_v1(
+            &recommendation,&signed,current,ram)?
+    };
     let selected=target.selected_model.clone();
     registry::install_verified_model_registry_v171(signed.clone());
     let prior_identity=m.run(|_|{
+        #[cfg(target_os="linux")]
+        if let Some(old)=engine_v190::profile(&signed,current){
+            return engine_v190::identity(old,state);
+        }
         let (config,acceleration)=verified_idle_runtime_config_v177(state,current)?;
         controlled_restart_identity_v1(&config,current,&acceleration,
             certified_concurrency_for_model_v1(state,current))
@@ -3017,8 +3093,7 @@ fn prepare_idle_model_migration_v177(
     if fresh.payload.issued_at_unix < previous.payload.issued_at_unix {
         return Err("model_migration_stale_registry".into());
     }
-    if !compatible_registry_refresh_v177(&previous.payload.models,
-        &fresh.payload.models, &state.models) {
+    if !compatible_runtime_registry_v190(&previous,&fresh,&state.models) {
         return Err("model_migration_definition_requires_recertification".into());
     }
     registry::install_verified_model_registry_v171(fresh.clone());
@@ -3812,6 +3887,10 @@ pub fn run_node_service(
     let mut last_control_report_revision_v1:Option<u64>=None;
     let mut next_control_start_v1=Instant::now();
     let mut next_auto_resume_v1=Instant::now();
+    #[cfg(target_os="linux")]
+    let mut engine_recovery_suppressed_v190=false;
+    #[cfg(target_os="linux")]
+    let mut next_engine_approval_v190=Instant::now();
     let maintenance_journal_v1=if control_session_v1.is_some(){
         Some(crate::core::idle_provisioning_v1::JournalStore::open(
             &crate::adapters::app_data_dir().join("node-maintenance-v1"),&hardware)?)
@@ -3819,6 +3898,36 @@ pub fn run_node_service(
 
 
 
+
+    #[cfg(target_os="linux")]
+    macro_rules! withdraw_engine_v190 {
+        () => {{
+            engine_recovery_suppressed_v190=true;
+            llama=None;
+            if let Some(runtime)=_managed_llama.as_mut(){
+                if let Err(error)=runtime.stop_verified_v1(){
+                    let _=send_heartbeat(&http,&auth_client,&mut auth,
+                        &controlled_held_heartbeat_v1(&base_heartbeat));
+                    return Err(error);
+                }
+            }
+            _managed_llama=None;
+            state=NodeState::detect();
+            base_heartbeat=ProductionHeartbeatV1::from_node_state(
+                &state,env!("CARGO_PKG_VERSION"),"laptop",&[]);
+            active_selected_model=base_heartbeat.model_id.clone();
+            active_capability=base_heartbeat.model_capability.clone();
+            active_runtime=base_heartbeat.runtime.clone();
+            runtime_acceleration=base_heartbeat.runtime_acceleration.clone();
+            poll_capabilities=base_heartbeat.capabilities.clone();
+            operational_limit_v1=base_heartbeat.concurrency_limit;
+            send_heartbeat(&http,&auth_client,&mut auth,
+                &controlled_held_heartbeat_v1(&base_heartbeat))?;
+            next_control_start_v1=Instant::now();
+            next_registry_refresh_v177=Instant::now()+registry_interval_v177;
+            println!("ENGINE_WITHDRAWN_LEGACY_START_PENDING=true");
+        }}
+    }
 
     loop {
         if stop.load(Ordering::Acquire)
@@ -3862,6 +3971,14 @@ pub fn run_node_service(
                 Err(error_v1) => Some(error_v1),
             };
             if let Some(reason_v1) = failure_v1 {
+                #[cfg(target_os="linux")]
+                if control_session_v1.is_some()
+                    &&queued_claimed_tasks_v1.is_empty()
+                    &&matches!(active_runtime.as_deref(),Some("zinc"|"gizinfer")){
+                    println!("OWNED_ENGINE_EXITED={reason_v1}");
+                    withdraw_engine_v190!();
+                    continue;
+                }
                 println!("MANAGED_LLAMA_RUNTIME_UNAVAILABLE={reason_v1}");
                 // MANAGED_LLAMA_CAPACITY_WITHDRAW_V1
                 let mut unavailable_v1 = base_heartbeat.clone();
@@ -3963,6 +4080,8 @@ pub fn run_node_service(
                             base_heartbeat=activated.heartbeat;
                             _managed_llama=Some(activated.runtime);
                             llama=Some(activated.local);
+                            #[cfg(target_os="linux")]
+                            {engine_recovery_suppressed_v190=false;}
                             println!("SIGNED_MODEL_REFRESH=PASS");
                         }
                         Err(_)=>println!("SIGNED_MODEL_REFRESH=DEFERRED_OR_FAILED"),
@@ -3983,18 +4102,65 @@ pub fn run_node_service(
                     && Instant::now()>=next_control_start_v1 {
                     next_control_start_v1=Instant::now()+Duration::from_secs(30);
                     let result=(||->Result<(),String>{
-                        let selected=if recover_completed{
-                            current_record.ok_or("maintenance_record_missing")?.target_model.clone()
-                        }else{
-                            active_selected_model.clone().ok_or("controlled_certified_model_missing")?
-                        };
+                        let mut selected=if recover_completed{
+                            Some(current_record.ok_or("maintenance_record_missing")?.target_model.clone())
+                        }else{active_selected_model.clone()};
                         let previous=crate::core::signed_model_registry::active_or_cached_model_registry_v171()
                             .ok_or("controlled_registry_missing")?;
                         let registry=crate::core::signed_model_registry::fetch_signed_model_registry_v171()?;
                         if registry.payload.issued_at_unix<previous.payload.issued_at_unix
-                            || !compatible_registry_refresh_v177(&previous.payload.models,
-                                &registry.payload.models,&state.models){
+                            || !compatible_runtime_registry_v190(&previous,&registry,&state.models){
                             return Err("controlled_registry_recertification_required".into());
+                        }
+                        #[cfg(target_os="linux")]
+                        if !restart&&!recover_completed&&!engine_recovery_suppressed_v190{
+                            if let Some(r)=durable.as_ref().filter(|r|
+                                r.stage==Stage::Activated
+                                &&engine_v190::profile(&registry,&r.target_model).is_some()){
+                                selected=Some(r.target_model.clone());
+                            }
+                        }
+                        let selected=selected.ok_or("controlled_certified_model_missing")?;
+                        #[cfg(target_os="linux")]
+                        if engine_v190::profile(&registry,&selected).is_some(){
+                            let expected=fresh.as_ref().ok_or("control_snapshot_missing")?
+                                .snapshot.clone();
+                            let mut m=ControlledModelMaintenanceV1{
+                                client,store,auth_client:&auth_client,auth:&mut auth,
+                                wallet:&wallet,key:private_key.as_str(),stop:&stop,
+                                expected:expected.clone(),
+                                held:controlled_held_heartbeat_v1(&base_heartbeat),
+                                http:Client::builder().no_proxy()
+                                    .redirect(reqwest::redirect::Policy::none())
+                                    .timeout(Duration::from_secs(8)).build()
+                                    .map_err(|_|"engine_recovery_http_failed")?,
+                            };
+                            let activated=engine_v190::recover(
+                                &mut m,journal_store,&state,&registry,&selected,
+                                durable.as_ref(),restart,recover_completed,
+                                &mut _managed_llama,&mut llama)?;
+                            drop(m);
+                            if !restart&&!recover_completed{
+                                let after=client.poll(store,&wallet,private_key.as_str(),
+                                    &auth.access_token,LocalIntent::Running)?;
+                                if after.snapshot!=expected||!after.fresh()
+                                    ||!controlled_local_running_v1(&stop){
+                                    return Err("engine_recovery_authority_changed".into());
+                                }
+                                send_heartbeat(&http,&auth_client,&mut auth,&activated.heartbeat)?;
+                            }
+                            state=activated.state;
+                            active_selected_model=Some(activated.selected);
+                            runtime_acceleration=activated.acceleration;
+                            operational_limit_v1=activated.limit;
+                            active_capability=activated.heartbeat.model_capability.clone();
+                            active_runtime=activated.heartbeat.runtime.clone();
+                            poll_capabilities=activated.heartbeat.capabilities.clone();
+                            base_heartbeat=activated.heartbeat;
+                            _managed_llama=Some(activated.runtime);
+                            llama=Some(activated.local);
+                            active_company_runtime_v1=None;
+                            return Ok(());
                         }
                         crate::core::signed_model_registry::install_verified_model_registry_v171(registry);
                         let next_state=NodeState::detect();
@@ -4129,11 +4295,55 @@ pub fn run_node_service(
                         }
                         Err(_)=>{
                             println!("CONTROLLED_RUNTIME_RECOVERY=DEFERRED");
+                            #[cfg(target_os="linux")]
+                            if plan==Plan::StartApprovedWorker
+                                &&!engine_recovery_suppressed_v190
+                                &&(matches!(active_runtime.as_deref(),Some("zinc"|"gizinfer"))
+                                    ||durable.as_ref().is_some_and(|r|
+                                        r.stage==Stage::Activated)){
+                                engine_recovery_suppressed_v190=true;
+                                llama=None;
+                                if let Some(runtime)=_managed_llama.as_mut(){
+                                    runtime.stop_verified_v1()?;
+                                }
+                                _managed_llama=None;
+                                state=NodeState::detect();
+                                base_heartbeat=ProductionHeartbeatV1::from_node_state(
+                                    &state,env!("CARGO_PKG_VERSION"),"laptop",&[]);
+                                active_selected_model=base_heartbeat.model_id.clone();
+                                active_capability=base_heartbeat.model_capability.clone();
+                                active_runtime=base_heartbeat.runtime.clone();
+                                runtime_acceleration=base_heartbeat.runtime_acceleration.clone();
+                                poll_capabilities=base_heartbeat.capabilities.clone();
+                                operational_limit_v1=base_heartbeat.concurrency_limit;
+                                send_heartbeat(&http,&auth_client,&mut auth,
+                                    &controlled_held_heartbeat_v1(&base_heartbeat))?;
+                                next_control_start_v1=Instant::now();
+                                println!("ENGINE_RECOVERY_FALLBACK_PENDING=true");
+                                continue;
+                            }
                             if restart||recover_completed{
                                 last_control_report_revision_v1=None;
                                 continue;
                             }
                         },
+                    }
+                }
+
+                #[cfg(target_os="linux")]
+                if plan.allows_new_work()
+                    &&matches!(active_runtime.as_deref(),Some("zinc"|"gizinfer")){
+                    let refresh=Instant::now()>=next_engine_approval_v190;
+                    let result=engine_v190::require_active_approval(
+                        &state,active_selected_model.as_deref().unwrap_or(""),
+                        durable.as_ref(),refresh);
+                    if refresh{
+                        next_engine_approval_v190=Instant::now()+Duration::from_secs(60);
+                    }
+                    if let Err(error)=result{
+                        println!("ENGINE_APPROVAL_WITHDRAWN={error}");
+                        withdraw_engine_v190!();
+                        continue;
                     }
                 }
 
@@ -5062,14 +5272,16 @@ pub fn run_node_service(
             .map(TaskEnvelope::task_id_text)
             .collect::<Vec<_>>();
 
-        let mut active_heartbeat_v1 =
+        let mut active_heartbeat_v1=if control_session_v1.is_some(){
+            let mut heartbeat=base_heartbeat.clone();
+            heartbeat.current_task_ids=active_ids_v1.clone();
+            heartbeat
+        }else{
             ProductionHeartbeatV1::from_node_state(
-                &state,
-                env!("CARGO_PKG_VERSION"),
-                "laptop",
-                &active_ids_v1,
-            );
+                &state,env!("CARGO_PKG_VERSION"),"laptop",&active_ids_v1)
+        };
 
+        if control_session_v1.is_none(){
         if let Some(selected_model_v1) =
             active_selected_model.as_deref()
         {
@@ -5081,6 +5293,8 @@ pub fn run_node_service(
 
             active_heartbeat_v1.runtime_acceleration =
                 runtime_acceleration.clone();
+        }
+
         }
 
         active_heartbeat_v1.concurrency_limit =
@@ -5227,6 +5441,8 @@ pub fn run_node_service(
                 .push(task_id_v1);
         }
 
+        #[cfg(target_os="linux")]
+        let mut engine_task_failed_v190=false;
         while !active_worker_ids_v1.is_empty() {
             let completion=if control_session_v1.is_some(){
                 match completion_rx_v1.recv_timeout(Duration::from_secs(5)){
@@ -5240,6 +5456,11 @@ pub fn run_node_service(
                     .map_err(|_|"task_worker_completion_channel_closed".to_string())?)
             };
             if let Some((completed_task_id_v1,completed_outcome_v1))=completion{
+            #[cfg(target_os="linux")]
+            if completed_outcome_v1.is_err()
+                &&matches!(active_runtime.as_deref(),Some("zinc"|"gizinfer")){
+                engine_task_failed_v190=true;
+            }
             active_worker_ids_v1.retain(
                 |task_id_v1|
                     task_id_v1 !=
@@ -5925,6 +6146,24 @@ pub fn run_node_service(
 
         if let Some((client,store))=control_session_v1.as_ref(){
             use crate::core::node_control_v1::{LocalIntent,Mode};
+            #[cfg(target_os="linux")]
+            if matches!(active_runtime.as_deref(),Some("zinc"|"gizinfer")){
+                if engine_task_failed_v190{
+                    withdraw_engine_v190!();
+                    continue;
+                }
+                if controlled_local_running_v1(&stop){
+                    let record=maintenance_journal_v1.as_ref()
+                        .ok_or("maintenance_journal_missing")?.latest()?;
+                    if let Err(error)=engine_v190::require_active_approval(
+                        &state,active_selected_model.as_deref().unwrap_or(""),
+                        record.as_ref(),false){
+                        println!("ENGINE_POST_TASK_APPROVAL_WITHDRAWN={error}");
+                        withdraw_engine_v190!();
+                        continue;
+                    }
+                }
+            }
             let fresh=if controlled_local_running_v1(&stop)
                 && controlled_refresh_dispatch_auth_v1(&mut auth){
                 client.poll(store,&public_wallet.wallet_address.to_ascii_lowercase(),

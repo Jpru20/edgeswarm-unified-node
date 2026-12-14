@@ -214,6 +214,7 @@ pub(crate) fn linux_candidate_launch_v190(
         }
         ModelLayout::ModelDirectory=>{
             arg(&mut plan.args,"--context",context.to_string())?;
+            plan.args.extend(strings(&["--device","gpu:0","--whole"]));
         }
         _=>return Err("candidate_layout_invalid"),
     }

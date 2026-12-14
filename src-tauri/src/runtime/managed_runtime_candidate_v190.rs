@@ -38,6 +38,7 @@ pub struct ManagedCandidate {
     port: u16,
     stopped: bool,
     base_url:String,
+    pub(super) limits_v190:Option<(u32,u32)>,
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -209,7 +210,7 @@ impl ManagedCandidate {
         // Never attach to, terminate, or adopt an unrelated listening process.
         drop(guard);
         let child=command.spawn().map_err(|e| format!("candidate_spawn_failed:{e}"))?;
-        let mut this=Self{child,client:http,protocol:plan.protocol,port:plan.port,stopped:false,base_url:format!("http://127.0.0.1:{}",plan.port)};
+        let mut this=Self{child,client:http,protocol:plan.protocol,port:plan.port,stopped:false,limits_v190:None,base_url:format!("http://127.0.0.1:{}",plan.port)};
         if let Err(e)=this.wait_ready(timeout,&mut check) {
             let cleanup=this.stop();
             return Err(format!("{e};cleanup={}",cleanup.is_ok()));

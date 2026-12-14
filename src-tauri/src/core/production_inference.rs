@@ -202,6 +202,7 @@ use crate::runtime::multi_runtime_v1::{
 #[derive(Clone)]
 pub struct ProductionLlamaClient {
     engine_v190:InferenceEngineV190,
+    limits_v190:Option<(u32,u32)>,
     http: Client,
     base_url: String,
     context_v176: std::sync::Arc<std::sync::OnceLock<RuntimeContextV176>>,
@@ -347,11 +348,25 @@ fn live_slot_context_v1(props:&Value,slots:&Value)->Result<u32,String>{
         .ok_or("controlled_context_slots_missing".into())
 }
 
+fn gizinfer_count_body_v190(body:&Value)->Result<Value,String>{
+    let messages=body["messages"].as_array()
+        .ok_or("gizinfer_chat_messages_missing")?;
+    if messages.len()!=1||messages[0]["role"].as_str()!=Some("user")
+        ||messages[0]["content"].as_str().is_none()
+        ||body["model"].as_str()!=Some("giztest")
+        ||["tools","json_schema","response_format"].iter()
+            .any(|k|body.get(*k).is_some()){
+        return Err("gizinfer_chat_profile_not_certified".into());
+    }
+    Ok(json!({"model":body["model"],"messages":messages}))
+}
+
 fn require_controlled_live_context_v1(
     engine:InferenceEngineV190,
+    limits:Option<(u32,u32)>,
     base:&str,body:&Value,authorized:Option<u64>,
     started:Instant,timeout:Duration,fence:&std::sync::atomic::AtomicBool,
-)->Result<(),String>{
+)->Result<u32,String>{
     use crate::core::controlled_runtime_http_v1::ControlledHttpReader;
     let output=authorized.and_then(|n|u32::try_from(n).ok())
         .filter(|n|*n>0&&*n<u32::MAX)
@@ -378,19 +393,33 @@ fn require_controlled_live_context_v1(
             }
             json!({"input_tokens":result["usage"]["prompt_tokens"]})
         }
-        InferenceEngineV190::GizInfer=>
-            return Err("gizinfer_native_context_adapter_required".into()),
+        InferenceEngineV190::GizInfer=>{
+            let request=gizinfer_count_body_v190(body)?;
+            query("/v1/messages/count_tokens",Some(&request))?
+        }
     };
     let input=counted["input_tokens"].as_u64()
         .and_then(|n|u32::try_from(n).ok()).filter(|n|*n>0)
         .ok_or("controlled_context_input_count_missing")?;
-    let props=query("/props",None)?;
-    let slots=query("/slots",None)?;
-    let capacity=live_slot_context_v1(&props,&slots)?;
+    let signed_capacity=if engine==InferenceEngineV190::LlamaCpp{
+        None
+    }else{
+        let (context,maximum)=limits.ok_or("engine_signed_limits_missing")?;
+        if output>maximum{return Err("engine_output_budget_exceeded".into());}
+        Some(context)
+    };
+    let capacity=if engine==InferenceEngineV190::GizInfer{
+        signed_capacity.ok_or("gizinfer_signed_context_missing")?
+    }else{
+        let props=query("/props",None)?;
+        let slots=query("/slots",None)?;
+        let live=live_slot_context_v1(&props,&slots)?;
+        signed_capacity.map_or(live,|limit|live.min(limit))
+    };
     let needed=crate::runtime::context_planner_v1::
         require_slot_fit_v1(input,output,capacity).map_err(str::to_string)?;
     println!("CONTROLLED_CONTEXT_FIT=PASS input={input} output={output} required={needed} capacity={capacity}");
-    Ok(())
+    Ok(input)
 }
 
 impl ProductionLlamaClient {
@@ -403,6 +432,7 @@ impl ProductionLlamaClient {
 
         Ok(Self {
             engine_v190:InferenceEngineV190::LlamaCpp,
+            limits_v190:None,
             http,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             context_v176: Default::default(),
@@ -416,6 +446,7 @@ impl ProductionLlamaClient {
     )->Result<Self,String>{
         let mut client=Self::new(runtime.base_url())?;
         client.engine_v190=runtime.engine_v190();
+        client.limits_v190=runtime.limits_v190();
         Ok(client)
     }
 
@@ -562,6 +593,13 @@ impl ProductionLlamaClient {
             (controlled_fence.is_none()||funding_v176.is_some()){
             return Err("candidate_execution_profile_not_certified".into());
         }
+
+        if self.engine_v190!=InferenceEngineV190::LlamaCpp{
+            let (_,maximum)=self.limits_v190.ok_or("engine_signed_limits_missing")?;
+            if !max_output_tokens.is_some_and(|n|n>0&&n<=u64::from(maximum)){
+                return Err("engine_output_budget_exceeded".into());
+            }
+        }
         let check_controlled_fence=||->Result<(),String>{
             if controlled_fence.is_some_and(|f|f.load(std::sync::atomic::Ordering::Acquire)){
                 return Err("controlled_execution_fenced".into());
@@ -679,11 +717,12 @@ impl ProductionLlamaClient {
         check_controlled_fence()?;
         // Controlled requests use an interruptible, isolated local HTTP
         // connection. The legacy transport and existing SSE parser remain.
+        let mut preflight_input_v190=None;
         let response:Box<dyn std::io::Read+'_>=if let Some(fence)=controlled_fence{
             use std::io::Read;
-            require_controlled_live_context_v1(
-                self.engine_v190,&self.base_url,&body,max_output_tokens,
-                started,request_timeout_v1,fence)?;
+            preflight_input_v190=Some(require_controlled_live_context_v1(
+                self.engine_v190,self.limits_v190,&self.base_url,&body,max_output_tokens,
+                started,request_timeout_v1,fence)?);
             check_controlled_fence()?;
             let remaining=request_timeout_v1.saturating_sub(started.elapsed());
             if remaining.is_zero(){
@@ -868,6 +907,15 @@ impl ProductionLlamaClient {
         };
 
         let latency_ms = started.elapsed().as_millis() as u64;
+
+        if self.engine_v190!=InferenceEngineV190::LlamaCpp{
+            if preflight_input_v190.map(u64::from)!=Some(input_tokens)
+                ||!runtime_token_count_reported
+                ||completion_tokens_v1!=Some(output_tokens)
+                ||output_tokens==0||output_tokens>u64::from(max_tokens){
+                return Err("engine_exact_token_accounting_failed".into());
+            }
+        }
 
         if output_tokens == 0 {
             output_tokens = ((output.chars().count() as u64) + 3) / 4;
@@ -1789,5 +1837,32 @@ mod adaptive_reasoning_budget_v1_tests {
             assert_eq!(value["code"], expected);
             assert!(!value.to_string().contains("unknown private diagnostic"));
         }
+    }
+}
+
+#[cfg(test)]
+mod gizinfer_token_count_v190_tests {
+    use super::*;
+
+    #[test]
+    fn gizinfer_token_count_preserves_exact_messages(){
+        let body=json!({
+            "model":"giztest",
+            "messages":[{"role":"user","content":"Calculate 17 times 3."}],
+            "max_tokens":128,"stream":true
+        });
+        let count=gizinfer_count_body_v190(&body).unwrap();
+        assert_eq!(count["messages"],body["messages"]);
+        assert_eq!(count["model"],body["model"]);
+        assert!(count.get("max_tokens").is_none());
+        assert!(count.get("stream").is_none());
+
+        let mut bad=body.clone();
+        bad["json_schema"]=json!({"type":"object"});
+        assert!(gizinfer_count_body_v190(&bad).is_err());
+
+        let mut bad=body.clone();
+        bad["model"]=json!("unapproved-model");
+        assert!(gizinfer_count_body_v190(&bad).is_err());
     }
 }

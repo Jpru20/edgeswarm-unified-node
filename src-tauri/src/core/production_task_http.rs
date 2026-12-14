@@ -137,7 +137,9 @@ pub fn send_heartbeat(
             crate::core::dynamic_funding_v176::runtime_context_metadata_v176(&live_heartbeat);
 
         live_heartbeat.metadata.dynamic_funding_v176 =
-            crate::core::dynamic_funding_v176::heartbeat_metadata_v176(&live_heartbeat);
+            if live_heartbeat.runtime.as_deref()==Some("llama.cpp"){
+                crate::core::dynamic_funding_v176::heartbeat_metadata_v176(&live_heartbeat)
+            }else{None};
 
         let response = http
             .post(format!("{}/admin/node-heartbeat", api_base()))

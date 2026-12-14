@@ -19,6 +19,12 @@ pub struct EngineArtifactV190{
 pub struct EngineProfileV190{
     pub profile_id:String,
     pub engine:String,
+    #[serde(default)]
+    pub production_certified:bool,
+    #[serde(default)]
+    pub approved_gpu_name:Option<String>,
+    #[serde(default)]
+    pub acceleration:Option<String>,
     pub platform:String,
     pub architecture:String,
     pub selected_model:String,
@@ -43,6 +49,29 @@ fn safe_path(s:&str)->bool{
 }
 
 impl EngineProfileV190{
+    pub(crate) fn tier_v190(&self)->Result<u8,String>{
+        match self.capability.as_str(){
+            "Neural-Inference-3B"|"Neural-Inference-4B"=>Ok(2),
+            "Neural-Inference-7B"|"Neural-Inference-8B"=>Ok(3),
+            "Neural-Inference-14B"=>Ok(4),
+            "Neural-Inference-24B"|"Neural-Inference-27B"|
+            "Neural-Inference-30B"=>Ok(5),
+            "Neural-Inference-70B-Plus"=>Ok(6),
+            _=>Err("engine_capability_invalid".into()),
+        }
+    }
+
+    pub(crate) fn require_production_v190(&self)->Result<(),String>{
+        self.validate()?;
+        self.tier_v190()?;
+        if !self.production_certified
+            ||!self.approved_gpu_name.as_ref().is_some_and(|s|!s.trim().is_empty())
+            ||!matches!(self.acceleration.as_deref(),Some("cuda"|"vulkan")){
+            return Err("engine_production_profile_not_certified".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self)->Result<Engine,String>{
         let engine=match self.engine.as_str(){
             "zinc"=>Engine::Zinc,
@@ -160,14 +189,20 @@ impl EngineProfileV190{
         }
         let out=std::process::Command::new("/usr/bin/timeout")
             .args(["5s","/usr/bin/nvidia-smi","--id=0",
-                "--query-gpu=memory.free","--format=csv,noheader,nounits"])
+                "--query-gpu=name,memory.free","--format=csv,noheader,nounits"])
             .output().map_err(|_|"engine_gpu_probe_unavailable")?;
         if !out.status.success(){
             return Err("engine_gpu_probe_failed".into());
         }
-        let free=std::str::from_utf8(&out.stdout)
-            .map_err(|_|"engine_gpu_probe_invalid")?.trim()
-            .parse::<u64>().map_err(|_|"engine_gpu_probe_invalid")?;
+        let row=std::str::from_utf8(&out.stdout)
+            .map_err(|_|"engine_gpu_probe_invalid")?.trim();
+        let (name,memory)=row.rsplit_once(',')
+            .ok_or("engine_gpu_probe_invalid")?;
+        if self.approved_gpu_name.as_deref().is_some_and(|n|n!=name.trim()){
+            return Err("engine_gpu_profile_mismatch".into());
+        }
+        let free=memory.trim().parse::<u64>()
+            .map_err(|_|"engine_gpu_probe_invalid")?;
         if free.checked_mul(1024*1024).unwrap_or(0)<self.min_available_vram_bytes{
             return Err("engine_profile_insufficient_vram".into());
         }

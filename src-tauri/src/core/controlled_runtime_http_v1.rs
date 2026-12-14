@@ -59,6 +59,7 @@ impl<'a> ControlledHttpReader<'a>{
         if !matches!((path,body.is_some()),
             ("/v1/chat/completions",true)|
             ("/v1/chat/completions/input_tokens",true)|
+            ("/v1/messages/count_tokens",true)|
             ("/props",false)|("/slots",false)|("/v1/models",false)){
             return Err("controlled_runtime_endpoint_denied".into());
         }

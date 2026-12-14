@@ -162,6 +162,16 @@ pub fn parse_model_recommendation_v1(value: &Value) -> Result<ModelRecommendatio
         return Err("recommended_model_id_missing".into());
     }
 
+    let runtime=model.get("runtime").and_then(Value::as_str)
+        .unwrap_or("llama.cpp");
+    let engine_profile=matches!(runtime,"zinc"|"gizinfer");
+    if engine_profile&&(model.get("filename").is_some()
+        ||model.get("downloadUrl").is_some()
+        ||model.get("files").is_some_and(|v|
+            !v.as_array().is_some_and(|a|a.is_empty()))){
+        return Err("engine_artifacts_must_use_signed_registry".into());
+    }
+
     let mut files = Vec::new();
 
     if let Some(pack) = model.get("files").and_then(Value::as_array) {
@@ -200,6 +210,7 @@ pub fn parse_model_recommendation_v1(value: &Value) -> Result<ModelRecommendatio
     if files.is_empty()
         && !(deterministic_only && !should_download)
         && !download_blocked
+        && !engine_profile
     {
         return Err(
             "recommended_model_files_missing".into()
@@ -1378,4 +1389,40 @@ pub(crate) fn stage_engine_pack_v190(
     guard.check()?;
     approved_engine_profile_v190(rec,registry)?;
     Ok(payload)
+}
+
+pub(crate) fn select_legacy_return_target_v190(
+    rec:&ModelRecommendationV1,
+    registry:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
+    state:&crate::core::NodeState,
+)->Result<(crate::core::signed_model_registry::SignedModelDefinitionV1,
+    Option<ModelRecommendationV1>),String>{
+    let ram=state.hardware.total_memory_bytes;
+    if rec.runtime!="llama.cpp"||rec.download_blocked{
+        return Err("engine_return_recommendation_invalid".into());
+    }
+    let candidates=registry.payload.models.iter().filter(|d|
+        idle_text_definition_allowed_v1(d,registry,ram)
+        &&rec.capability.as_deref().map_or(true,|c|c==d.capability)
+        &&rec.files.iter().any(|f|
+            f.filename==d.artifacts[0].filename
+            &&f.sha256.eq_ignore_ascii_case(&d.artifacts[0].sha256)
+            &&f.artifact_role=="model"))
+        .collect::<Vec<_>>();
+    let d=candidates.iter().copied().find(|d|
+        d.selected_model==rec.model_id||d.artifact_id==rec.model_id)
+        .or_else(||if candidates.len()==1{Some(candidates[0])}else{None})
+        .ok_or("engine_return_signed_model_missing")?;
+    let ready=state.models.iter().any(|m|m.selected_model==d.selected_model
+        &&m.runtime=="llama.cpp"&&m.status=="ready"
+        &&m.capacity_status==crate::core::capacity::CapacityStatus::Certified
+        &&m.certified_concurrency.unwrap_or(0)>0);
+    if ready{return Ok((d.clone(),None));}
+    if !rec.should_download{return Err("engine_return_download_not_approved".into());}
+    let mut pack=rec.clone();
+    pack.model_id=d.selected_model.clone();
+    pack.capability=Some(d.capability.clone());
+    pack.files.retain(|f|f.filename==d.artifacts[0].filename);
+    bind_idle_pack_v1(&mut pack,registry,ram)?;
+    Ok((d.clone(),Some(pack)))
 }
