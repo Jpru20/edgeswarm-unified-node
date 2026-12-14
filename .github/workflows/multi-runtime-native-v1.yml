@@ -9,6 +9,7 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - '.github/workflows/multi-runtime-native-v1.yml'
+      - '.github/workflows/multi-runtime-contract-v1.yml'
 permissions:
   contents: read
 jobs:
