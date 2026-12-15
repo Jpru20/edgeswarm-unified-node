@@ -6,7 +6,22 @@ use super::{controlled_attempt_transport_v1::{AttemptTransport,BoundAssignment,E
 use serde_json::{json,Value};
 use std::{fs::{self,OpenOptions,File},io::Write,path::Path,sync::{atomic::{AtomicBool,AtomicU64,Ordering},mpsc},thread,time::{Duration,Instant}};
 
-pub fn enabled()->bool{false} // Explicit release lock, not an env switch.
+// Local operator opt-in selects the protocol; backend authorization remains mandatory.
+pub fn enabled()->bool {
+    #[cfg(all(target_os="linux",target_arch="x86_64"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        *ENABLED.get_or_init(||{
+            let path=Path::new("/etc/edgeswarm-node-controlled-v1");
+            let Ok(m)=fs::symlink_metadata(path) else{return false;};
+            m.is_file() && m.uid()==0 && m.mode()&0o022==0
+                && m.len()==8 && fs::read(path).is_ok_and(|b|b.as_slice()==b"enabled\\n")
+        })
+    }
+    #[cfg(not(all(target_os="linux",target_arch="x86_64")))]
+    {false}
+}
 // Independent control trust anchor is a release input, not the model
 // registry key, an environment override or a task-provided value.
 pub(crate) fn approved_control_signer()->Option<&'static str>{Some("0x8ad4c25d7c102f34da5002f404eb1059d909d486")}
