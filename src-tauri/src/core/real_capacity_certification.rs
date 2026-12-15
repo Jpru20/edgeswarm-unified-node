@@ -574,6 +574,13 @@ pub(crate) fn qualify_owned_engine_v190(
             ||result.output_tokens>u64::from(maximum)
             ||result.input_tokens.saturating_add(result.output_tokens)>u64::from(context)
             ||result.finish_reason.as_deref()!=Some("stop"){
+            #[cfg(feature="dev-tools")]
+            eprintln!(
+                "ENGINE_QUALIFICATION_DIAGNOSTIC case={} expected={:?} response={:?} streamed={:?} method={} input={} output={} finish={:?}",
+                i+1,expected,answer["response"],streamed,
+                result.token_count_method,result.input_tokens,
+                result.output_tokens,result.finish_reason
+            );
             return Err(format!("engine_qualification_case_failed:{}",i+1));
         }
         println!("ENGINE_QUALIFICATION_CASE={}|PASS",i+1);

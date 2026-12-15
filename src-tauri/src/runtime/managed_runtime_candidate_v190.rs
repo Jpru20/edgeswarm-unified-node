@@ -37,6 +37,8 @@ pub struct ManagedCandidate {
     protocol: Protocol,
     port: u16,
     stopped: bool,
+    #[cfg(target_os="linux")]
+    _workspace_v190: Option<GizWorkspaceV190>,
     base_url:String,
     pub(super) limits_v190:Option<(u32,u32)>,
 }
@@ -187,7 +189,7 @@ impl ManagedCandidate {
     }
 
     pub(super) fn start_guarded_v190(
-        plan:LaunchPlan,timeout:Duration,
+        mut plan:LaunchPlan,timeout:Duration,
         mut check:impl FnMut()->Result<(),String>,
     )->Result<Self,String>{
         check()?;
@@ -195,6 +197,10 @@ impl ManagedCandidate {
         let guard=TcpListener::bind(("127.0.0.1",plan.port))
             .map_err(|_| "candidate_port_occupied".to_string())?;
         let http=client(Duration::from_secs(120))?;
+        #[cfg(target_os="linux")]
+        let workspace=if plan.executable==plan.cwd.join(".giz/bin/giz"){
+            Some(GizWorkspaceV190::prepare(&mut plan)?)
+        }else{None};
         let mut command=Command::new(&plan.executable);
         command.args(&plan.args).current_dir(&plan.cwd).env_clear()
             .env("LANG","C.UTF-8").envs(plan.env.iter().map(|(k,v)|(k,v)))
@@ -210,7 +216,10 @@ impl ManagedCandidate {
         // Never attach to, terminate, or adopt an unrelated listening process.
         drop(guard);
         let child=command.spawn().map_err(|e| format!("candidate_spawn_failed:{e}"))?;
-        let mut this=Self{child,client:http,protocol:plan.protocol,port:plan.port,stopped:false,limits_v190:None,base_url:format!("http://127.0.0.1:{}",plan.port)};
+        let mut this=Self{child,client:http,protocol:plan.protocol,port:plan.port,stopped:false,
+            #[cfg(target_os="linux")]
+            _workspace_v190:workspace,
+            limits_v190:None,base_url:format!("http://127.0.0.1:{}",plan.port)};
         if let Err(e)=this.wait_ready(timeout,&mut check) {
             let cleanup=this.stop();
             return Err(format!("{e};cleanup={}",cleanup.is_ok()));
@@ -398,4 +407,44 @@ mod tests {
         let mut v=v; v["usage"]["completion_tokens"]=json!(513);
         assert!(parse_completion(v).is_err());
     }
+}
+
+#[cfg(target_os="linux")]
+struct GizWorkspaceV190(PathBuf);
+
+#[cfg(target_os="linux")]
+impl GizWorkspaceV190 {
+    fn prepare(plan:&mut LaunchPlan)->Result<Self,String>{
+        use std::os::unix::fs::{DirBuilderExt,MetadataExt,PermissionsExt,symlink};
+        let root=plan.cwd.clone();
+        let base=root.parent().ok_or("giz_workspace_parent")?.join("giz-workspaces");
+        match fs::DirBuilder::new().mode(0o700).create(&base){
+            Ok(())=>{},
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
+            Err(e)=>return Err(e.to_string()),
+        }
+        let m=fs::symlink_metadata(&base).map_err(|e|e.to_string())?;
+        if !m.is_dir()||m.permissions().mode()&0o077!=0||
+            m.uid()!=fs::metadata(&root).map_err(|e|e.to_string())?.uid(){
+            return Err("giz_workspace_not_private".into());
+        }
+        let home=base.join(uuid::Uuid::new_v4().to_string());
+        fs::DirBuilder::new().mode(0o700).create(&home).map_err(|e|e.to_string())?;
+        let guard=Self(home.clone());
+        for name in [".cache",".local","tmp"]{
+            fs::DirBuilder::new().mode(0o700).create(home.join(name)).map_err(|e|e.to_string())?;
+        }
+        symlink(root.join(".giz"),home.join(".giz")).map_err(|e|e.to_string())?;
+        plan.env.retain(|(k,_)|!matches!(k.to_str(),Some("HOME"|"PATH"|"TMPDIR")));
+        let path=std::env::join_paths([home.join(".giz/bin"),"/usr/bin".into(),"/bin".into()])
+            .map_err(|_|"giz_workspace_path")?;
+        plan.env.extend([("HOME".into(),home.clone().into_os_string()),
+            ("PATH".into(),path),("TMPDIR".into(),home.join("tmp").into_os_string())]);
+        plan.cwd=home;
+        Ok(guard)
+    }
+}
+#[cfg(target_os="linux")]
+impl Drop for GizWorkspaceV190{
+    fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}
 }

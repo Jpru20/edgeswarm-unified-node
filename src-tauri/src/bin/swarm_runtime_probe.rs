@@ -262,6 +262,16 @@ fn real(engine:&str,sha:&str)->Result<(),String>{
             LaunchInputs{executable:home.join(".giz/bin/giz"),
                 model:CandidateModel::GizInfer{directory:home.join(".local/share/gizlang/models/gizai/Qwen4-35B-A3B-Gizlang-NV4")},home}
         },
+        "giz-pack"=>{
+            let home=root.join("giz-v190-pack-check/runtime");
+            LaunchInputs{
+                executable:home.join(".giz/bin/giz"),
+                model:CandidateModel::GizInfer{
+                    directory:home.join("model")
+                },
+                home
+            }
+        },
         _=>return Err("unknown_lab_engine".into()),
     };
     edgeswarm_unified_node_lib::runtime::managed_runtime_v1::
