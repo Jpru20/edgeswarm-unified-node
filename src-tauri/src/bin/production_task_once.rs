@@ -237,6 +237,7 @@ fn run() -> Result<(), String> {
                 &auth_client,
                 &mut auth,
                 &failure,
+                false,
             )?;
 
             println!(
@@ -319,6 +320,7 @@ fn run() -> Result<(), String> {
         &auth_client,
         &mut auth,
         &submit_payload,
+        false,
     )?;
 
     println!("RESULT_SUBMIT_HTTP_STATUS={}", outcome.status);
@@ -373,6 +375,7 @@ fn run() -> Result<(), String> {
                 &auth_client,
                 &mut auth,
                 &payload,
+                false,
             )?;
 
         println!(

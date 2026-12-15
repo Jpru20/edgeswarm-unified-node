@@ -276,3 +276,9 @@ required-features = ["dev-tools"]
 name = "swarm-runtime-probe"
 path = "src/bin/swarm_runtime_probe.rs"
 required-features = ["dev-tools"]
+
+
+[[bin]]
+name = "edgeswarm-unified-node"
+path = "src/main.rs"
+required-features = ["desktop"]
