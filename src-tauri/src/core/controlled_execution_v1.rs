@@ -26,16 +26,32 @@ pub fn enabled()->bool {
 // registry key, an environment override or a task-provided value.
 pub(crate) fn approved_control_signer()->Option<&'static str>{Some("0x8ad4c25d7c102f34da5002f404eb1059d909d486")}
 
+fn controlled_retrieval_profile_v190(a:&BoundAssignment)->bool{
+    let t=a.task();
+    let Some(c)=t.tool_contract.as_ref() else{return true;};
+    let Some(p)=c.node_owned_retrieval_v1.as_ref() else{return false;};
+    a.binding().model_id=="gizinfer:qwen4-35b-a3b-nv4"
+        &&c.version.as_deref()==Some("node-tool-policy-v1")&&c.stage.as_deref()==Some("required")
+        &&c.initial_search.is_none()&&c.initial_query.is_none()
+        &&p.version=="node-owned-retrieval-v1"&&p.attempt_version==Some(a.binding().attempt_version)
+        &&p.information_requirements.len()==1&&!p.information_requirements[0].trim().is_empty()
+        &&c.required_capabilities.len()==2&&c.required_capabilities.iter().any(|x|x=="Web-Retrieval-Node-Owned-V1")
+        &&c.required_capabilities.iter().any(|x|x=="Web-Retrieval-Tool-V1")
+        &&c.allowed_tools.len()==2&&c.allowed_tools.iter().any(|x|x=="web.search")&&c.allowed_tools.iter().any(|x|x=="web.fetch")
+        &&c.web_search.as_ref().and_then(|x|x.broker_path.as_deref())==Some("/swarm/search")
+}
+
 fn profile(a:&BoundAssignment)->Result<(),String>{
     let t=a.task();
     let c=t.execution_contract.as_ref().ok_or("controlled_execution_contract_missing")?;
     if t.attempt_id.is_some()||t.company_model.is_some()||t.vision_input.is_some()
-        ||t.selected_context_v1.is_some()||t.tool_contract.is_some()||t.dynamic_funding_v176.is_some()
+        ||t.selected_context_v1.is_some()||!controlled_retrieval_profile_v190(a)||t.dynamic_funding_v176.is_some()
         ||a.binding().model_id=="lfm3:1.7b"
         ||!t.required_model.as_deref().is_some_and(|s|s.starts_with("Neural-Inference-"))
         ||!t.max_output_tokens.is_some_and(|n|n>0)
         ||c.version.as_deref()!=Some("adaptive-execution-v1")
         ||c.output_token_budget!=t.max_output_tokens||c.progress_reporting!=Some(true)
+        ||(c.context_derived_output_v190==Some(true)&&(a.binding().model_id!="gizinfer:qwen4-35b-a3b-nv4"||t.max_output_tokens!=Some(32767)))
         ||!c.absolute_ceiling_ms.is_some_and(|n|n>0)
         ||t.prompt.trim().is_empty(){
         return Err("controlled_native_profile_not_certified".into());
@@ -204,9 +220,18 @@ fn acknowledge_cancel(a:&BoundAssignment,transport:&AttemptTransport,auth:&mut L
     let allowed=AtomicBool::new(false);
     p.admitted_cancel_directive_ack(&send_exact(transport,&p,auth,refresh,&allowed,&allowed)?)
 }
-pub(crate) fn run<F,R>(task:TaskEnvelope,hardware:&str,key:&str,mut auth:LocalAuth,
+pub(crate) fn run<F,R>(task:TaskEnvelope,hardware:&str,key:&str,auth:LocalAuth,
     transport:&AttemptTransport,root:&Path,stop:&AtomicBool,interval:Duration,refresh:R,execute:F)->Result<(),String>
 where F:FnOnce(&mut dyn FnMut(&str),&AtomicBool)->Result<Value,String>,
+      R:Fn(&LocalAuth)->Result<LocalAuth,String>+Sync {
+
+    run_with_context_v190(task,hardware,key,auth,transport,root,stop,
+        interval,refresh,|_,_,_,callback,fence|execute(callback,fence))
+}
+
+pub(crate) fn run_with_context_v190<F,R>(task:TaskEnvelope,hardware:&str,key:&str,mut auth:LocalAuth,
+    transport:&AttemptTransport,root:&Path,stop:&AtomicBool,interval:Duration,refresh:R,execute:F)->Result<(),String>
+where F:FnOnce(&BoundAssignment,&str,&LocalAuth,&mut dyn FnMut(&str),&AtomicBool)->Result<Value,String>,
       R:Fn(&LocalAuth)->Result<LocalAuth,String>+Sync {
     let a=BoundAssignment::from_task(task,hardware)?;
     profile(&a)?;
@@ -295,7 +320,7 @@ where F:FnOnce(&mut dyn FnMut(&str),&AtomicBool)->Result<Value,String>,
         let mut pending=String::new();let mut flushed=Instant::now();
         let result=if stop.load(Ordering::Acquire)||fence.load(Ordering::Acquire){Err("controlled_execution_fenced".into())}
         else{
-            execute(&mut |delta:&str|{
+            execute(&a,&id,&auth,&mut |delta:&str|{
                 if stop.load(Ordering::Acquire){fence.store(true,Ordering::Release);}
                 if fence.load(Ordering::Acquire){return;}
                 let count=delta.chars().count() as u64;

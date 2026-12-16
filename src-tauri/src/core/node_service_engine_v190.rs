@@ -110,6 +110,18 @@ pub(super) fn restrict_heartbeat(
         .map(|f|f.bytes as f64).sum::<f64>()/1073741824.0);
     h.capabilities=vec![p.capability.clone()];
     h.eligible_model_capabilities=h.capabilities.clone();
+    if p.engine=="gizinfer"{
+        h.capabilities.extend(["Web-Retrieval-Tool-V1".into(),"Web-Retrieval-Node-Owned-V1".into()]);
+        let model=p.model_files.iter().find(|f|f.path=="model/model.safetensors").ok_or("engine_model_artifact_missing")?;
+        let runtime=p.runtime_files.iter().find(|f|f.path==".giz/bin/giz").ok_or("engine_runtime_artifact_missing")?;
+        h.metadata.runtime_context_v176=Some(json!({
+            "version":"managed-engine-context-v190","profileId":p.profile_id,
+            "modelId":p.selected_model,"modelArtifactId":p.artifact_id,
+            "artifactSha256":model.sha256,"engineRuntimeSha256":runtime.sha256,
+            "runtimeSha256":h.metadata.runtime_sha256.as_ref().ok_or("engine_release_hash_missing")?,
+            "contextWindowTokens":p.context_tokens,"slotCount":1,"certifiedContextEvidence":false
+        }));
+    }
     h.models_available=vec![p.selected_model.clone()];
     h.metadata.model_capacity_v1.retain(|m|
         m.selected_model==p.selected_model);

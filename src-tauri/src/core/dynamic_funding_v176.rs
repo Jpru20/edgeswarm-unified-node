@@ -383,7 +383,7 @@ pub(crate) fn runtime_context_metadata_v176(
     h: &crate::core::production_heartbeat::ProductionHeartbeatV1
 ) -> Option<Value> {
     if !cfg!(any(target_os="macos",target_os="windows",target_os="linux"))
-        || !legacy_funding_metadata_version_v1(&h.app_version,cfg!(target_os="macos"))
+        || !(legacy_funding_metadata_version_v1(&h.app_version,cfg!(target_os="macos")) || (cfg!(all(target_os="linux",target_arch="x86_64"))&&h.app_version=="1.9.0"))
         || h.status!="online" || h.model_status!="ready"
         || h.runtime.as_deref()!=Some("llama.cpp")
         || h.metadata.company_model_v1.ready

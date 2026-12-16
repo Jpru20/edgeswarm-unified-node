@@ -342,6 +342,11 @@ fn apply_direct_reasoning_v180(body: &mut Value) {
         json!({"enable_thinking":false});
 }
 
+fn apply_gizinfer_reasoning_v190(body:&mut Value,direct:bool){
+    body["reasoning_effort"]=json!(if direct{"off"}else{"high"});
+    body["chat_template_kwargs"]=json!({"enable_thinking":!direct});
+}
+
 fn live_slot_context_v1(props:&Value,slots:&Value)->Result<u32,String>{
     crate::runtime::context_planner_v1::slot_layout_v1(props,slots)?
         .iter().map(|(_,n)|*n).min()
@@ -358,15 +363,33 @@ fn gizinfer_count_body_v190(body:&Value)->Result<Value,String>{
             .any(|k|body.get(*k).is_some()){
         return Err("gizinfer_chat_profile_not_certified".into());
     }
-    Ok(json!({"model":body["model"],"messages":messages}))
+    let mut count=json!({"model":body["model"],"messages":messages});
+    match (body.get("reasoning_effort"),body.get("chat_template_kwargs")){
+        (None,None)=>{},
+        (Some(effort),Some(kwargs))=>{
+            let thinking=match effort.as_str(){
+                Some("off")=>false,
+                Some("high")=>true,
+                _=>return Err("gizinfer_reasoning_mode_not_certified".into()),
+            };
+            if kwargs!=&json!({"enable_thinking":thinking}){
+                return Err("gizinfer_reasoning_settings_conflict".into());
+            }
+            count["reasoning_effort"]=effort.clone();
+            count["chat_template_kwargs"]=kwargs.clone();
+        }
+        _=>return Err("gizinfer_reasoning_settings_incomplete".into()),
+    }
+    Ok(count)
 }
 
 fn require_controlled_live_context_v1(
     engine:InferenceEngineV190,
     limits:Option<(u32,u32)>,
-    base:&str,body:&Value,authorized:Option<u64>,
+    base:&str,body:&mut Value,authorized:Option<u64>,
     started:Instant,timeout:Duration,fence:&std::sync::atomic::AtomicBool,
-)->Result<u32,String>{
+    context_derived:bool,
+)->Result<(u32,u32),String>{
     use crate::core::controlled_runtime_http_v1::ControlledHttpReader;
     let output=authorized.and_then(|n|u32::try_from(n).ok())
         .filter(|n|*n>0&&*n<u32::MAX)
@@ -409,17 +432,25 @@ fn require_controlled_live_context_v1(
         Some(context)
     };
     let capacity=if engine==InferenceEngineV190::GizInfer{
-        signed_capacity.ok_or("gizinfer_signed_context_missing")?
+        let signed=signed_capacity.ok_or("gizinfer_signed_context_missing")?;
+        let models=query("/v1/models",None)?;
+        if !models["data"].as_array().is_some_and(|a|a.len()==1&&a[0]["id"].as_str()==Some("giztest")
+            &&a[0]["max_model_len"].as_u64()==Some(u64::from(signed))){return Err("gizinfer_live_context_mismatch".into());}
+        signed
     }else{
         let props=query("/props",None)?;
         let slots=query("/slots",None)?;
         let live=live_slot_context_v1(&props,&slots)?;
         signed_capacity.map_or(live,|limit|live.min(limit))
     };
-    let needed=crate::runtime::context_planner_v1::
-        require_slot_fit_v1(input,output,capacity).map_err(str::to_string)?;
+    let output=if context_derived{
+        if engine!=InferenceEngineV190::GizInfer{return Err("context_derived_runtime_denied".into());}
+        crate::runtime::context_planner_v1::natural_output_capacity_v190(capacity,input,output).map_err(str::to_string)?
+    }else{output};
+    let needed=crate::runtime::context_planner_v1::require_slot_fit_v1(input,output,capacity).map_err(str::to_string)?;
+    body["max_tokens"]=json!(output);
     println!("CONTROLLED_CONTEXT_FIT=PASS input={input} output={output} required={needed} capacity={capacity}");
-    Ok(input)
+    Ok((input,output))
 }
 
 impl ProductionLlamaClient {
@@ -488,6 +519,8 @@ impl ProductionLlamaClient {
                 models.len()==1&&models[0]["id"].as_str()==Some(protocol.model_alias)
                 &&models[0].pointer("/status/value").and_then(Value::as_str)
                     .map_or(true,|v|v=="loaded"));
+            let ready=ready&&(self.engine_v190!=InferenceEngineV190::GizInfer||
+                self.limits_v190.is_some_and(|(ctx,_)|data["data"][0]["max_model_len"].as_u64()==Some(u64::from(ctx))));
             return if ready{Ok(())}else{Err("candidate_model_not_ready".into())};
         }
 
@@ -522,6 +555,31 @@ impl ProductionLlamaClient {
         Ok(())
     }
 
+
+    pub(crate) fn gizinfer_evidence_count_v190(
+        &self,prompt:&str,original:&str,
+        timeout_ms:u64,fence:&std::sync::atomic::AtomicBool,
+    )->Option<usize>{
+        if self.engine_v190!=InferenceEngineV190::GizInfer||timeout_ms==0{
+            return None;
+        }
+        let grounded=prompt.strip_prefix(original.trim())
+            .is_some_and(|s|s.trim_start().starts_with("[EDGESWARM_RETRIEVAL_CONTEXT_V1]"));
+        let direct=direct_reasoning_eligible_v180(original,grounded)
+            &&std::env::var("SWARM_ADAPTIVE_REASONING_V1")
+                .ok().as_deref().map_or(true,|v|v=="1");
+        let mut body=json!({"model":"giztest","messages":[
+            {"role":"user","content":prompt.trim()}]});
+        apply_gizinfer_reasoning_v190(&mut body,direct);
+        let count=gizinfer_count_body_v190(&body).ok()?;
+        let response=crate::core::controlled_runtime_http_v1::
+            ControlledHttpReader::context_json_v1(
+                &self.base_url,"/v1/messages/count_tokens",Some(&count),
+                Duration::from_millis(timeout_ms.min(12000)),fence).ok()?;
+        response["input_tokens"].as_u64()
+            .and_then(|n|usize::try_from(n).ok()).filter(|n|*n>0)
+    }
+
     pub(crate) fn diagnostic_token_count_v176(&self, prompt: &str) -> Option<usize> {
         crate::core::swarm_token_context_v1::count_tokens_at_v176(
             &self.base_url, prompt
@@ -549,6 +607,8 @@ impl ProductionLlamaClient {
             None,
             None,
             None,
+            false,
+            false,
         )
     }
 
@@ -571,6 +631,8 @@ impl ProductionLlamaClient {
             None,
             None,
             None,
+            false,
+            false,
         )
     }
 
@@ -584,6 +646,8 @@ impl ProductionLlamaClient {
         policy_prompt: Option<&str>,
         funding_v176: Option<&crate::core::dynamic_funding_v176::FundingSessionV176>,
         controlled_fence: Option<&std::sync::atomic::AtomicBool>,
+        giz_planner_v190: bool,
+        context_derived_v190: bool,
     ) -> Result<ProductionInferenceResult, String>
     where
         F: FnMut(&str),
@@ -625,7 +689,7 @@ impl ProductionLlamaClient {
             max_output_tokens.map(|_| requested),
         );
 
-        let request_max_tokens: i64 =
+        let mut request_max_tokens: i64 =
             if generation.max_tokens == u32::MAX
             {
                 -1
@@ -633,7 +697,7 @@ impl ProductionLlamaClient {
                 generation.max_tokens.max(1) as i64
             };
 
-        let max_tokens =
+        let mut max_tokens =
             if request_max_tokens < 0 {
                 0
             } else {
@@ -685,8 +749,13 @@ impl ProductionLlamaClient {
                     "[EDGESWARM_RETRIEVAL_CONTEXT_V1]"))
                 .unwrap_or(false);
 
-            if direct_reasoning_eligible_v180(original,grounded)
-                && self.adaptive_reasoning_supported_v180() {
+            let direct=direct_reasoning_eligible_v180(original,grounded);
+            if self.engine_v190==InferenceEngineV190::GizInfer{
+                let direct=direct&&std::env::var("SWARM_ADAPTIVE_REASONING_V1")
+                    .ok().as_deref().map_or(true,|v|v=="1");
+                apply_gizinfer_reasoning_v190(&mut body,direct);
+                println!("GIZINFER_REASONING_MODE={}",if direct{"off"}else{"high"});
+            }else if direct&&self.adaptive_reasoning_supported_v180(){
                 apply_direct_reasoning_v180(&mut body);
                 println!("NODE_REASONING_MODE_V180=direct");
             } else {
@@ -695,7 +764,10 @@ impl ProductionLlamaClient {
         }
         }
 
-        if adaptive_execution && generation.mode == "json" {
+        if giz_planner_v190 {
+            apply_gizinfer_reasoning_v190(&mut body,true);
+        }
+        if !giz_planner_v190 && self.engine_v190!=InferenceEngineV190::GizInfer && adaptive_execution && generation.mode == "json" {
             body["json_schema"] = json!({
                 "type": "object"
             });
@@ -720,9 +792,12 @@ impl ProductionLlamaClient {
         let mut preflight_input_v190=None;
         let response:Box<dyn std::io::Read+'_>=if let Some(fence)=controlled_fence{
             use std::io::Read;
-            preflight_input_v190=Some(require_controlled_live_context_v1(
-                self.engine_v190,self.limits_v190,&self.base_url,&body,max_output_tokens,
-                started,request_timeout_v1,fence)?);
+            let (input,output)=require_controlled_live_context_v1(
+                self.engine_v190,self.limits_v190,&self.base_url,&mut body,max_output_tokens,
+                started,request_timeout_v1,fence,context_derived_v190)?;
+            preflight_input_v190=Some(input);
+            request_max_tokens=i64::from(output);
+            max_tokens=output;
             check_controlled_fence()?;
             let remaining=request_timeout_v1.saturating_sub(started.elapsed());
             if remaining.is_zero(){
@@ -998,6 +1073,24 @@ impl ProductionLlamaClient {
         )
     }
 
+
+    pub(crate) fn execute_gizinfer_web_planner_v190(
+        &self,prompt:&str,ceiling:u64,
+        fence:&std::sync::atomic::AtomicBool,
+    )->Result<ProductionInferenceResult,String>{
+        if self.engine_v190!=InferenceEngineV190::GizInfer{
+            return Err("gizinfer_planner_runtime_mismatch".into());
+        }
+        let result=self.execute_streaming_with_policy(
+            prompt,Some(512),true,Some(ceiling),|_|{},
+            None,None,Some(fence),true,false
+        )?;
+        if result.finish_reason.as_deref()!=Some("stop"){
+            return Err("gizinfer_planner_incomplete".into());
+        }
+        Ok(result)
+    }
+
     pub(crate) fn execute_web_planner_v176(
         &self, prompt: &str,
     ) -> Result<ProductionInferenceResult, String> {
@@ -1031,7 +1124,7 @@ impl ProductionLlamaClient {
         } else if let Some(callback) = callback {
             self.execute_streaming_with_policy(
                 prompt,budget,adaptive,ceiling,callback,
-                Some(policy_prompt),funding_v176,None,
+                Some(policy_prompt),funding_v176,None,false,false,
             )
         } else {
             self.execute_with_policy(
@@ -1048,7 +1141,19 @@ impl ProductionLlamaClient {
         &self,prompt:&str,policy_prompt:&str,budget:Option<u64>,ceiling:Option<u64>,
         callback:&mut dyn FnMut(&str),fence:&std::sync::atomic::AtomicBool
     )->Result<ProductionInferenceResult,String>{
-        self.execute_streaming_with_policy(prompt,budget,true,ceiling,callback,Some(policy_prompt),None,Some(fence))
+        self.execute_streaming_with_policy(prompt,budget,true,ceiling,callback,Some(policy_prompt),None,Some(fence),false,false)
+    }
+
+    pub(crate) fn execute_customer_controlled_budget_v190(
+        &self,prompt:&str,policy_prompt:&str,budget:Option<u64>,ceiling:Option<u64>,
+        callback:&mut dyn FnMut(&str),fence:&std::sync::atomic::AtomicBool,context_derived:bool,
+    )->Result<ProductionInferenceResult,String>{
+        if context_derived&&self.engine_v190!=InferenceEngineV190::GizInfer{return Err("context_derived_runtime_denied".into());}
+        self.execute_streaming_with_policy(prompt,budget,true,ceiling,callback,Some(policy_prompt),None,Some(fence),false,context_derived)
+    }
+
+    pub(crate) fn gizinfer_context_v190(&self)->Option<u32>{
+        if self.engine_v190==InferenceEngineV190::GizInfer{self.limits_v190.map(|x|x.0)}else{None}
     }
 
     fn execute_with_policy(

@@ -386,6 +386,47 @@ impl AttemptTransport{
     }
     // A transport failure may be an ambiguous commit. Do not automatically
     // retry, fallback to legacy submission, or mark cancellation complete.
+
+    pub(crate) fn search_v190(
+        &self,a:&BoundAssignment,id:&str,key:&str,
+        auth:&super::production_task_http::LocalAuth,
+        query:&str,limit:u64,sequence:u64,
+        fence:&std::sync::atomic::AtomicBool,
+    )->Result<super::web_retrieval_tool_v1::SearchBrokerResponseV1,String>{
+        use std::sync::atomic::Ordering;
+        if fence.load(Ordering::Acquire)||auth.access_token.is_empty()
+            ||query.is_empty()||query.encode_utf16().count()>500
+            ||query.chars().any(char::is_control)
+            ||!(1..=10).contains(&limit)||!(1..=8).contains(&sequence){
+            return Err("controlled_search_request_invalid".into());
+        }
+        let event=a.prepare(id,sequence,EventPayload::SearchClaim{
+            query_sha256:digest(query.as_bytes())},key)?;
+        let signed:Value=serde_json::from_slice(event.exact_body())
+            .map_err(|_|"controlled_search_encode_failed")?;
+        let b=a.binding();
+        let mut url=self.url.clone();url.set_path("/swarm/search");
+        let response=self.http.post(url).bearer_auth(&auth.access_token)
+            .timeout(Duration::from_secs(20)).json(&json!({
+                "taskId":b.task_id,"hardwareId":b.hardware_id,
+                "providerEmail":auth.provider_email.trim().to_lowercase(),
+                "attemptVersion":b.attempt_version,"searchSequence":sequence,
+                "query":query,"limit":limit,"signedSearchV190":signed
+            })).send().map_err(|_|"controlled_search_outcome_unknown")?;
+        if response.status().as_u16()!=200{return Err("controlled_search_denied".into());}
+        let mut raw=Vec::new();
+        response.take(2097153).read_to_end(&mut raw)
+            .map_err(|_|"controlled_search_response_invalid")?;
+        if raw.len()>2097152||fence.load(Ordering::Acquire){
+            return Err("controlled_search_response_fenced".into());
+        }
+        let value:Value=serde_json::from_slice(&raw).map_err(|_|"controlled_search_response_invalid")?;
+        if value["ok"].as_bool()!=Some(true)||value["query"].as_str()!=Some(query){
+            return Err("controlled_search_response_query_mismatch".into());
+        }
+        serde_json::from_value(value).map_err(|_|"controlled_search_response_invalid".into())
+    }
+
     pub fn send(&self,event:&PreparedEvent,bearer:&str)->Result<EventReply,String>{
         if bearer.is_empty(){return Err("controlled_event_auth_missing".into());}
         let mut url=self.url.clone();

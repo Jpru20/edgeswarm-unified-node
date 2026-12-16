@@ -68,6 +68,30 @@ pub fn required_context_v1(input:u32,output:u32)->Result<u32,&'static str>{
     input.checked_add(output).ok_or("context_overflow")
 }
 
+
+// A full-context reservation funds natural completion.
+// Actual rendered input determines remaining generation space.
+pub(crate) fn natural_output_capacity_v190(
+    context:u32,input:u32,reserved:u32,
+)->Result<u32,&'static str>{
+    if context<256||input==0||reserved!=context-1{
+        return Err("natural_completion_reservation_invalid");
+    }
+    context.checked_sub(input)
+        .filter(|n|*n>0&&*n<=reserved)
+        .ok_or("natural_completion_context_exhausted")
+}
+
+#[test]
+fn natural_completion_uses_remaining_context_v190(){
+    assert_eq!(natural_output_capacity_v190(32768,56,32767),Ok(32712));
+    assert_eq!(natural_output_capacity_v190(32768,16000,32767),Ok(16768));
+    assert_eq!(natural_output_capacity_v190(32768,32000,32767),Ok(768));
+    assert!(natural_output_capacity_v190(32768,32768,32767).is_err());
+    assert!(natural_output_capacity_v190(32768,56,512).is_err());
+    assert!(natural_output_capacity_v190(32768,0,32767).is_err());
+}
+
 pub fn require_slot_fit_v1(input:u32,output:u32,capacity:u32)
     ->Result<u32,&'static str>{
     let needed=required_context_v1(input,output)?;

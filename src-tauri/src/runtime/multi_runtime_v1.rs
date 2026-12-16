@@ -195,7 +195,10 @@ pub(crate) fn linux_candidate_launch_v190(
         return Err("native_candidate_platform_not_certified");
     }
     if port<1024||matches!(port,18081|18082)
-        ||context<256||context>LAB_CONTEXT||threads==0||threads>64{
+        ||context<256||context>match &inputs.model{
+            CandidateModel::GizInfer{..}=>32768,
+            _=>LAB_CONTEXT,
+        }||threads==0||threads>64{
         return Err("native_candidate_resource_profile_invalid");
     }
     let mut plan=linux_lab_launch(inputs)?;

@@ -35,6 +35,9 @@ pub struct AdaptiveExecutionContract {
     pub output_token_budget: Option<u64>,
 
     #[serde(default)]
+    pub context_derived_output_v190: Option<bool>,
+
+    #[serde(default)]
     pub execution_budget_ms: Option<u64>,
 
     #[serde(default)]

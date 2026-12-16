@@ -563,7 +563,7 @@ pub(crate) fn qualify_owned_engine_v190(
         }
         let mut streamed=String::new();
         let result=client.execute_customer_controlled_v1(
-            prompt,prompt,Some(u64::from(maximum)),Some(120_000),
+            prompt,prompt,Some(u64::from(maximum.min(512))),Some(120_000),
             &mut |chunk|streamed.push_str(chunk),cancel)?;
         let answer:Value=serde_json::from_str(&result.ai_output)
             .map_err(|_|"engine_qualification_output_invalid")?;

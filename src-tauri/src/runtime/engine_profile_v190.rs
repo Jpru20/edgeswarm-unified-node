@@ -80,7 +80,8 @@ impl EngineProfileV190{
         };
         if !safe_path(&self.profile_id)||self.profile_id.contains('/')
             ||self.platform!="linux"||self.architecture!="x64"
-            ||self.context_tokens<256||self.context_tokens>8192
+            ||self.context_tokens<256
+            ||self.context_tokens>if engine==Engine::GizInfer{32768}else{8192}
             ||self.max_output_tokens==0
             ||self.max_output_tokens>=self.context_tokens
             ||self.min_available_ram_bytes<1024*1024*1024

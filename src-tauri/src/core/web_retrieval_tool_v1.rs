@@ -54,7 +54,7 @@ struct SearchBrokerResultV1 {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SearchBrokerResponseV1 {
+pub(crate) struct SearchBrokerResponseV1 {
     ok: bool,
     #[serde(default)]
     provider: String,
@@ -123,6 +123,34 @@ pub struct PreparedNodeWebRetrievalV1 {
     pub search_count: usize,
     pub source_count: usize,
     pub telemetry_v176: Value,
+}
+
+
+pub(crate) struct RetrievalHooksV190<'a>{
+    pub(crate) plan:&'a mut dyn FnMut(&str)->Result<ProductionInferenceResult,String>,
+    pub(crate) search:&'a mut dyn FnMut(&str,u64,u64)->Result<SearchBrokerResponseV1,String>,
+    pub(crate) count:&'a dyn Fn(&str)->Option<usize>,
+    pub(crate) check:&'a dyn Fn()->Result<(),String>,
+    pub(crate) input_capacity_v190:Option<usize>,
+}
+
+impl RetrievalHooksV190<'_>{
+    fn run_plan(&mut self,prompt:&str)->Result<ProductionInferenceResult,String>{
+        (self.check)()?;
+        let result=(self.plan)(prompt)?;
+        (self.check)()?;
+        Ok(result)
+    }
+
+    fn run_search(&mut self,query:&str,limit:u64,sequence:u64)
+        ->Result<SearchBrokerResponseV1,String>{
+        (self.check)()?;
+        let query=truncate_chars_v1(&clean_v1(query),500);
+        let result=(self.search)(&query,limit,sequence)?;
+        (self.check)()?;
+        if !result.ok{return Err("retrieval_search_not_authorized".into());}
+        Ok(result)
+    }
 }
 
 fn clean_v1(value: &str) -> String {
@@ -598,6 +626,20 @@ fn parse_followup_plan_v176(
 ) -> Result<Option<String>, &'static str> {
     let v: Value = serde_json::from_str(raw)
         .map_err(|_| "planner_invalid_json")?;
+    // Normalize an exact fenced JSON planner response.
+    // The existing action and query validation remains authoritative.
+    let v = if let Some(text) = v.as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("response"))
+        .and_then(Value::as_str)
+    {
+        let json = text.trim()
+            .strip_prefix("```json\n")
+            .and_then(|s| s.strip_suffix("\n```"))
+            .ok_or("planner_invalid_json")?;
+        serde_json::from_str::<Value>(json)
+            .map_err(|_| "planner_invalid_json")?
+    } else { v };
     let obj = v.as_object().ok_or("planner_invalid_object")?;
 
     match v.get("action").and_then(Value::as_str) {
@@ -652,13 +694,23 @@ fn followup_search_query_v1(
     search_query: &str,
     sources: &[NodeWebSourceRecordV1],
 ) -> Option<String> {
+
+    followup_search_query_shared_v190(
+        &mut |p|llama.execute_web_planner_v176(p),search_query,sources)
+}
+
+fn followup_search_query_shared_v190(
+    planner: &mut dyn FnMut(&str)->Result<ProductionInferenceResult,String>,
+    search_query: &str,
+    sources: &[NodeWebSourceRecordV1],
+) -> Option<String> {
     if sources.is_empty() {
         return None;
     }
 
     let prompt = build_web_planner_prompt_v176(search_query, sources);
 
-    let result = match llama.execute_web_planner_v176(&prompt) {
+    let result = match planner(&prompt) {
         Ok(result) => result,
         Err(reason) => {
             let safe = if reason.starts_with("production_llama_")
@@ -1250,10 +1302,41 @@ pub fn prepare_node_web_retrieval_v1(
     access_token: &str,
     provider_email: &str,
     hardware_id: &str,
-    mut answer_first_v1: Option<&mut dyn FnMut(
+    answer_first_v1: Option<&mut dyn FnMut(
         &str
     ) -> Result<ProductionInferenceResult,String>>,
 ) -> Result<Option<PreparedNodeWebRetrievalV1>, String> {
+    let Some(broker_path) = broker_path_v1(task) else {
+        return Ok(None);
+    };
+
+    if task.node_control_v1.is_some(){
+        return Err("controlled_retrieval_requires_signed_transport".into());
+    }
+    let http = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .no_proxy()
+        .build()
+        .map_err(|_| "node_web_search_client_build_failed".to_string())?;
+
+
+    let mut plan=|p:&str|llama.execute_web_planner_v176(p);
+    let mut search=|q:&str,l:u64,n:u64|
+        search_broker_v1(&http,task,access_token,provider_email,
+            hardware_id,&broker_path,q,l,n);
+    let count=|p:&str|llama.diagnostic_token_count_v176(p);
+    let check=||Ok(());
+    let mut hooks=RetrievalHooksV190{
+        plan:&mut plan,search:&mut search,count:&count,check:&check,input_capacity_v190:None};
+    prepare_node_web_retrieval_shared_v190(task,&mut hooks,answer_first_v1)
+}
+
+pub(crate) fn prepare_node_web_retrieval_shared_v190(
+    task:&TaskEnvelope,hooks:&mut RetrievalHooksV190<'_>,
+    mut answer_first_v1:Option<&mut dyn FnMut(&str)
+        ->Result<ProductionInferenceResult,String>>,
+)->Result<Option<PreparedNodeWebRetrievalV1>,String>{
     let Some(broker_path) = broker_path_v1(task) else {
         return Ok(None);
     };
@@ -1262,6 +1345,19 @@ pub fn prepare_node_web_retrieval_v1(
         .tool_contract
         .as_ref()
         .ok_or_else(|| "node_tool_contract_missing".to_string())?;
+
+    (hooks.check)()?;
+    let controlled=task.node_control_v1.is_some();
+    if let Some(binding)=task.node_control_v1.as_ref(){
+        if broker_path!="/swarm/search"
+            ||contract.stage.as_deref()!=Some("required")
+            ||contract.initial_search.is_some()
+            ||contract.initial_query.is_some()
+            ||contract.node_owned_retrieval_v1.as_ref()
+                .and_then(|r|r.attempt_version)!=Some(binding.attempt_version){
+            return Err("controlled_retrieval_binding_invalid".into());
+        }
+    }
 
     if !contract
         .required_capabilities
@@ -1341,7 +1437,7 @@ REQUEST:
 {}"#, request
                         );
 
-                        llama.execute_web_planner_v176(&prompt)
+                        hooks.run_plan(&prompt)
                             .map(|r|r.ai_output)
                     }
                 )?)
@@ -1355,22 +1451,12 @@ REQUEST:
 
 
 
-    let http = Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .no_proxy()
-        .build()
-        .map_err(|_| "node_web_search_client_build_failed".to_string())?;
-
     let started = Instant::now();
 
     let initial_response = match node_owned_query.as_deref() {
         Some(query) => {
             println!("NODE_OWNED_INITIAL_SEARCH_V1=true");
-            search_broker_v1(
-                &http, task, access_token, provider_email,
-                hardware_id, &broker_path, query, max_results, 1,
-            )?
+            hooks.run_search(query,max_results,1)?
         }
         None => initial_search_response_v1(task)?,
     };
@@ -1379,7 +1465,7 @@ REQUEST:
 
     let mut searches = Vec::new();
     let mut sources = Vec::new();
-    let selection_enabled = env::var("SWARM_WEB_PASSAGE_SELECTION_V176")
+    let selection_enabled = controlled||env::var("SWARM_WEB_PASSAGE_SELECTION_V176")
         .ok().as_deref() == Some("1");
 
     let evidence_budget_v176 = match env::var("SWARM_WEB_EVIDENCE_TOKEN_BUDGET_V176") {
@@ -1415,6 +1501,7 @@ REQUEST:
     });
 
     let fetch_started_v176 = Instant::now();
+    (hooks.check)()?;
     sources.extend(fetch_search_results_v1(
         &initial_response.results,
         &initial_query,
@@ -1424,6 +1511,7 @@ REQUEST:
         node_owned_query.is_some(),
         &mut seen_urls,
     ));
+    (hooks.check)()?;
 
     let focused_node_owned_v1 = answer_first_v1.is_some()
         && focused_lookup_anchor_v1(task).is_some();
@@ -1448,6 +1536,7 @@ REQUEST:
     let mut native_collection_searches_v1 = 0_u64;
 
     loop {
+        (hooks.check)()?;
         let native_query =
             if sequence<=search_budget && seen_urls.len()<max_fetches {
                 local_collection_plan_v1.as_ref().and_then(|plan| {
@@ -1495,7 +1584,7 @@ REQUEST:
                     }
 
                     let started = Instant::now();
-                    let result = assess_lookup_sufficiency_v1(task, llama, rows);
+                    let result = assess_lookup_sufficiency_shared_v190(task,&mut |p|hooks.run_plan(p),rows);
                     planner_calls += 1;
                     planner_wall_ms += started.elapsed().as_millis() as u64;
                     result
@@ -1509,12 +1598,23 @@ REQUEST:
                 }
                 NodeOwnedEvidenceDecisionV1::Search(query) => query,
             }
+        } else if controlled {
+            let phase=Instant::now();
+            let next=assess_lookup_sufficiency_shared_v190(
+                task,&mut |p|hooks.run_plan(p),&sources)?;
+            planner_calls+=1;
+            planner_wall_ms+=phase.elapsed().as_millis() as u64;
+            match next{
+                Some(query)=>query,
+                None if !sources.is_empty()=>break,
+                None=>return Err("controlled_retrieval_no_evidence".into()),
+            }
         } else {
             if sequence > search_budget || seen_urls.len() >= max_fetches {
                 break;
             }
         let planner_started_v176 = Instant::now();
-        let planned_query = followup_search_query_v1(llama, &initial_query, &sources);
+        let planned_query = followup_search_query_shared_v190(&mut |p|hooks.run_plan(p),&initial_query,&sources);
         planner_wall_ms += planner_started_v176.elapsed().as_millis() as u64;
         planner_calls += 1;
         let Some(next_query) = planned_query else { break; };
@@ -1531,7 +1631,7 @@ REQUEST:
         let query_key = normalized_query.to_ascii_lowercase();
 
         if normalized_query.is_empty() || seen_queries.contains(&query_key) {
-            if focused_node_owned_v1 {
+            if controlled||focused_node_owned_v1 {
                 return Err("node_owned_repeated_query".into());
             }
             break;
@@ -1540,17 +1640,7 @@ REQUEST:
         seen_queries.insert(query_key);
 
         let search_started_v176 = Instant::now();
-        let response = search_broker_v1(
-            &http,
-            task,
-            access_token,
-            provider_email,
-            hardware_id,
-            &broker_path,
-            &normalized_query,
-            max_results,
-            sequence,
-        )?;
+        let response = hooks.run_search(&normalized_query,max_results,sequence)?;
 
         search_wall_ms += search_started_v176.elapsed().as_millis() as u64;
         followup_search_calls += 1;
@@ -1577,6 +1667,7 @@ REQUEST:
 
         if remaining > 0 {
             let fetch_started_v176 = Instant::now();
+            (hooks.check)()?;
             sources.extend(fetch_search_results_v1(
                 &response.results,
                 &source_query,
@@ -1586,6 +1677,7 @@ REQUEST:
                 node_owned_query.is_some(),
                 &mut seen_urls,
             ));
+            (hooks.check)()?;
             fetch_wall_ms += fetch_started_v176.elapsed().as_millis() as u64;
             fetch_batches += 1;
         }
@@ -1617,6 +1709,11 @@ REQUEST:
         }
     }
 
+    let evidence_budget_v176=if let Some(cap)=hooks.input_capacity_v190{
+        let original=(hooks.count)(task.prompt.trim()).ok_or("controlled_retrieval_tokenizer_unavailable")?;
+        let available=cap.checked_sub(original).filter(|n|*n>0).ok_or("controlled_retrieval_context_exhausted")?;
+        Some(evidence_budget_v176.map_or(available,|n|n.min(available)))
+    }else{evidence_budget_v176};
     let mut budget_metrics_v176 = None;
 
     if let Some(target) = evidence_budget_v176.filter(|_| !focused_node_owned_v1) {
@@ -1625,15 +1722,14 @@ REQUEST:
         let before_chars = sources.iter()
             .map(|s| s.evidence.chars().count()).sum::<usize>();
 
-        let original_tokens = llama
-            .diagnostic_token_count_v176(task.prompt.trim())
+        let original_tokens = (hooks.count)(task.prompt.trim())
             .ok_or("node_web_budget_tokenizer_unavailable")?;
 
         let (selected, added, cap) = fit_evidence_budget_v176(
             &sources, original_tokens, target,
             |candidate| {
                 let prompt = build_grounded_prompt_v1(&task.prompt, candidate);
-                llama.diagnostic_token_count_v176(prompt.trim())
+                (hooks.count)(prompt.trim())
             },
         )?;
 
@@ -1708,7 +1804,7 @@ REQUEST:
             .or(task.max_output_tokens);
 
         if let Some(limit)=budget {
-            let tokens=llama.diagnostic_token_count_v176(&result.ai_output)
+            let tokens=(hooks.count)(&result.ai_output)
                 .ok_or("collection_token_count_unavailable")?;
 
             if tokens as u64>limit {
@@ -1770,8 +1866,8 @@ REQUEST:
         .ok().as_deref() == Some("1")
     {
         let diagnostic_started = Instant::now();
-        let original = llama.diagnostic_token_count_v176(task.prompt.trim());
-        let grounded = llama.diagnostic_token_count_v176(final_prompt.trim());
+        let original = (hooks.count)(task.prompt.trim());
+        let grounded = (hooks.count)(final_prompt.trim());
         let added = original.zip(grounded)
             .and_then(|(a,b)| b.checked_sub(a));
 
@@ -1782,6 +1878,7 @@ REQUEST:
             serde_json::json!(diagnostic_started.elapsed().as_millis() as u64);
     }
 
+    (hooks.check)()?;
     Ok(Some(PreparedNodeWebRetrievalV1 {
         accepted_answer_v1,
         telemetry_v176,
@@ -2004,6 +2101,16 @@ fn assess_lookup_sufficiency_v1(
     llama: &ProductionLlamaClient,
     sources: &[NodeWebSourceRecordV1],
 ) -> Result<Option<String>, String> {
+
+    assess_lookup_sufficiency_shared_v190(
+        task,&mut |p|llama.execute_web_planner_v176(p),sources)
+}
+
+fn assess_lookup_sufficiency_shared_v190(
+    task: &TaskEnvelope,
+    planner: &mut dyn FnMut(&str)->Result<ProductionInferenceResult,String>,
+    sources: &[NodeWebSourceRecordV1],
+) -> Result<Option<String>, String> {
     let plan = task.tool_contract.as_ref()
         .and_then(|c| c.node_owned_retrieval_v1.as_ref())
         .ok_or("node_owned_plan_missing")?;
@@ -2026,7 +2133,7 @@ fn assess_lookup_sufficiency_v1(
         plan.information_requirements.join("\n"), evidence
     );
 
-    let result = llama.execute_web_planner_v176(&prompt)
+    let result = planner(&prompt)
         .map_err(|_| "node_owned_evidence_assessment_failed")?;
 
     parse_followup_plan_v176(&result.ai_output)
@@ -2832,6 +2939,14 @@ mod planner_v176_tests {
             ),
             Ok(Some("Stockholm concerts November 2026".into()))
         );
+    }
+
+    #[test]
+    fn gizinfer_fenced_planner_keeps_action_validation(){
+        let valid=serde_json::json!({"response":"```json\n{\"action\":\"search\",\"query\":\"official documentation\"}\n```"}).to_string();
+        assert_eq!(parse_followup_plan_v176(&valid),Ok(Some("official documentation".into())));
+        let bad=serde_json::json!({"response":"```json\n{\"action\":\"execute\"}\n```"}).to_string();
+        assert!(parse_followup_plan_v176(&bad).is_err());
     }
 
     #[test]

@@ -687,10 +687,11 @@ fn build_task_submit_payload(
             false,None,Some(&prepared.assets),None,None
         )
     } else if let Some(fence)=controlled_fence_v1 {
-        llama.execute_customer_controlled_v1(
+        llama.execute_customer_controlled_budget_v190(
             &task.prompt,policy_prompt,effective_max_output_tokens_v1,
             adaptive_absolute_ceiling_ms_v1,
-            on_chunk.ok_or("controlled_stream_callback_missing")?,fence)
+            on_chunk.ok_or("controlled_stream_callback_missing")?,fence,
+            task.execution_contract.as_ref().and_then(|c|c.context_derived_output_v190)==Some(true))
     } else {
         llama.execute_customer_v176(
             &task.prompt, policy_prompt,
@@ -1066,6 +1067,7 @@ fn model_recommendation_payload_v1(state: &NodeState) -> Value {
                     bytes / 1024 / 1024
                 }),
         "appVersion": env!("CARGO_PKG_VERSION"),
+        "hardwareId":state.hardware_identity.hardware_id,
         "supportsSignedEngineProfilesV190":
             cfg!(all(target_os="linux",target_arch="x86_64"))
             &&crate::core::controlled_execution_v1::enabled(),
@@ -1358,19 +1360,60 @@ fn run_claimed_task_worker_v1(
         let transport=AttemptTransport::approved_https("https://api.edgeswarm.io/","api.edgeswarm.io")?
             .with_cancel_signer(signer)?;
         let root=crate::adapters::app_data_dir().join("controlled-attempt-journal-v1");
-        let task_auth=auth.clone();
-        controlled_execution_v1::run(task.clone(),&hardware,private_key.as_str(),auth,&transport,
+        controlled_execution_v1::run_with_context_v190(task.clone(),&hardware,private_key.as_str(),auth,&transport,
             &root,stop.as_ref(),Duration::from_secs(5),
             |stale|{
                 let client=SupabaseAuthClient::from_env()?;
                 crate::core::production_task_http::refresh_auth(&client,&stale.access_token)
             },
-            |callback,fence|build_task_submit_payload(
-                &task,&task.prompt,llama.as_ref(),None,&task_auth.provider_email,
-                &wallet_address,&hardware,private_key.as_str(),active_selected_model.as_deref(),
-                active_capability.as_deref(),active_runtime.as_deref(),&runtime_acceleration,
-                true,Some(callback),&task_auth,"controlled", &stop,None,None,Some(fence)
-            )
+            |assignment,execution_id,task_auth,callback,fence|{
+                // CONTROLLED_GIZINFER_RETRIEVAL_V190: the planner and search
+                // use the exact execution ID acknowledged by the server.
+                let mut execution=task.clone();
+                let started=Instant::now();
+                let ceiling=task.execution_contract.as_ref().and_then(|c|c.absolute_ceiling_ms).ok_or("controlled_deadline_missing")?;
+                let remaining=||ceiling.checked_sub(started.elapsed().as_millis() as u64)
+                    .filter(|n|*n>0).ok_or_else(||"controlled_retrieval_deadline".to_string());
+                let check=||->Result<(),String>{
+                    if fence.load(Ordering::Acquire)||stop.load(Ordering::Acquire){return Err("controlled_execution_fenced".into());}
+                    remaining()?;Ok(())
+                };
+                let mut prepared=None;
+                if task.tool_contract.is_some(){
+                    use crate::core::web_retrieval_tool_v1::{RetrievalHooksV190,prepare_node_web_retrieval_shared_v190};
+                    let client=llama.as_ref().ok_or("controlled_retrieval_runtime_missing")?;
+                    let ctx=client.gizinfer_context_v190().ok_or("controlled_retrieval_runtime_mismatch")?;
+                    let natural=task.execution_contract.as_ref().and_then(|c|c.context_derived_output_v190)==Some(true);
+                    let reserve=if natural{1}else{u32::try_from(task.max_output_tokens.ok_or("retrieval_budget_missing")?).map_err(|_|"retrieval_budget_invalid")?};
+                    let cap=ctx.checked_sub(reserve).filter(|n|*n>0).ok_or("retrieval_input_capacity_missing")? as usize;
+                    let mut plan=|p:&str|client.execute_gizinfer_web_planner_v190(p,remaining()?,fence);
+                    let mut search=|q:&str,l:u64,n:u64|transport.search_v190(assignment,execution_id,private_key.as_str(),task_auth,q,l,n,fence);
+                    let count=|p:&str|client.gizinfer_evidence_count_v190(p,&task.prompt,remaining().ok()?,fence);
+                    let mut hooks=RetrievalHooksV190{plan:&mut plan,search:&mut search,count:&count,check:&check,input_capacity_v190:Some(cap)};
+                    let result=prepare_node_web_retrieval_shared_v190(&task,&mut hooks,None)?.ok_or("controlled_retrieval_not_runnable")?;
+                    if result.source_count==0{return Err("controlled_retrieval_no_evidence".into());}
+                    execution.prompt=result.prompt.clone();prepared=Some(result);
+                }
+                check()?;
+                if let Some(c)=execution.execution_contract.as_mut(){c.absolute_ceiling_ms=Some(remaining()?);}
+                let mut result=build_task_submit_payload(
+                    &execution,&task.prompt,llama.as_ref(),None,&task_auth.provider_email,
+                    &wallet_address,&hardware,private_key.as_str(),active_selected_model.as_deref(),
+                    active_capability.as_deref(),active_runtime.as_deref(),&runtime_acceleration,
+                    true,Some(callback),task_auth,execution_id,&stop,None,None,Some(fence))?;
+                check()?;
+                if let Some(p)=prepared{
+                    let hash=crate::core::node_control_wire_v1::digest(p.ledger_json.as_bytes());
+                    let signature=result_signing::sign_tool_execution(&task.task_id_text(),&hash,&hardware,private_key.as_str())?;
+                    let obj=result.get_mut("payload").and_then(Value::as_object_mut).ok_or("controlled_retrieval_result_invalid")?;
+                    obj.insert("toolExecutionJson".into(),Value::String(p.ledger_json));
+                    obj.insert("toolExecutionHash".into(),Value::String(hash));
+                    obj.insert("toolExecutionSignature".into(),Value::String(signature));
+                    obj.insert("retrievalTelemetryV176".into(),p.telemetry_v176);
+                    println!("CONTROLLED_RETRIEVAL_LEDGER_SIGNED=true searches={} sources={}",p.search_count,p.source_count);
+                }
+                Ok(result)
+            }
         )?;
         println!("CONTROLLED_RESULT_RECEIVED_FOR_VERIFICATION=true");
         return Ok(TaskWorkerOutcomeV1{correction_requested:false});
