@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Isolated text-only Qwen3.5 9B Q4 trial on an M4 Mac mini using a v1 lab.
 
-Usage: python3 -I swarm_mac_gizinfer_qwen35_9b.py ~/swarm-gizbench-v1.XXXX
-Use the lab printed by the earlier comparison. Only the pinned model assets are
-downloaded. Inference is local and synthetic. No changes to the node or routing.
+Usage: python3 -I swarm_mac_gizinfer_qwen35_9b.py [--extended] ~/swarm-gizbench-v1.XXXX
+The default 2K smoke test can fetch pinned text assets. The optional 8K run
+uses only verified local assets. Inference is local and synthetic.
 """
-import fcntl, queue, threading
+import argparse, fcntl, queue, random, threading
 import contextlib, hashlib, http.client, json, os, platform, re, secrets, shutil
 import signal, socket, statistics, subprocess as sp, sys, tempfile, time
 from pathlib import Path
@@ -47,6 +47,7 @@ FILES = {
 }
 WEIGHT_BYTES = 6510158272
 ROWS, KV = 128, 4
+LONG_CONTEXT, SUSTAIN_SECONDS = 8192, 120
 
 def local_json(port, path, timeout=2):
     conn = http.client.HTTPConnection(HOST,port,timeout=timeout)
@@ -146,13 +147,26 @@ def vm_sample(pid, phase, start, work):
     check(level=='1','MEMORY_PRESSURE_'+level)
     idle()
 
-def metal_status(work):
+def server_log(work):
     data=(work/'giz.log').read_text(errors='replace')
-    data=re.sub(r'\x1b\[[0-9;]*m','',data)
+    return re.sub(r'\x1b\[[0-9;?]*[a-zA-Z]','',data)
+
+def metal_status(work,alias,port):
+    data=server_log(work)
     if re.search(r'fall(?:ing)? back to cpu|cpu[- ]only (mode|inference)|using cpu backend|'
                  r'no (?:compatible |available )?(?:metal |apple )?gpu|metal (?:is )?(?:unavailable|disabled|not supported)|'
-                 r'(?:device|backend)\s*[:=]\s*cpu\b',data,re.I):
+                 r'(?:device|backend)\s*[:=]\s*cpu\b|\[cpu\]:\s*ready\b',data,re.I):
         return 'CPU_FALLBACK'
+    # 0.3.15 prints "done" for kernel tuning on a separate line. Match the
+    # serving backend of this exact model and listener, not device discovery.
+    ready=re.findall(r'(?im)^[ \t]*(\S+)[ \t]+\[([^\]\n]+)\]:[ \t]*ready at '
+                     r'http://127\.0\.0\.1:(\d+)/v1(?=\s|$)',data)
+    if ready:
+        if all(a==alias and dev.lower()=='metal' and p==str(port) for a,dev,p in ready):
+            return 'METAL_READY'
+        return 'BACKEND_MISMATCH'
+    if re.search(r'\[[^\]\n]+\]:\s*ready\b',data,re.I):
+        return 'UNCONFIRMED'
     if re.search(r'reading the weights into Apple M4 \(metal[^)]*\)[^\r\n]*done',data,re.I):
         return 'WEIGHTS_LOADED'
     if re.search(r'(?:(?:weights|model) loaded (?:on|into)|running (?:on|with)|using|backend\s*[:=]|device\s*[:=])'
@@ -161,11 +175,24 @@ def metal_status(work):
     if re.search('Apple M4.*metal',data,re.I): return 'DETECTED_ONLY'
     return 'UNCONFIRMED'
 
+def check_context(work,alias,port,context):
+    # Confirm the limit actually allocated to this chat instead of assuming
+    # that the server honored the requested command-line setting.
+    prefix=re.escape('%s [metal]: ready at http://%s:%d/v1'%(alias,HOST,port))
+    line=re.search(r'(?im)^[ \t]*'+prefix+r'(?=\s|$)[^\n]*',server_log(work))
+    check(line,'METAL_READY_LINE_MISSING')
+    sizes=re.findall(r'([\d,]+) positions\b',line[0],re.I)
+    check(sizes,'SERVER_CONTEXT_UNKNOWN')
+    actual=min(int(x.replace(',','')) for x in sizes)
+    say('SERVER_CONTEXT='+str(actual))
+    check(actual>=context,'SERVER_CONTEXT_REDUCED')
+    return actual
+
 @contextlib.contextmanager
-def server(work,env,giz,model):
+def server(work,env,giz,model,context=2048):
     port = free_port()
     alias = 'bench'+secrets.token_hex(5)
-    args = [giz,'serve',alias+'='+str(model),'--context','2048','--slots','1',
+    args = [giz,'serve',alias+'='+str(model),'--context',str(context),'--slots','1',
             '--drafts','0','--kv',str(KV),'--no-vision','--prefix','off','--rows',str(ROWS),
             '--host',HOST,'--port',str(port)]
     pressure(); idle()
@@ -187,11 +214,12 @@ def server(work,env,giz,model):
                 time.sleep(1)
             else: raise Stop('GIZ_MODEL_LOAD_TIMEOUT')
             say('MODELS_READY_S=%.2f'%(CLOCK()-start))
-            check(metal_status(work)!='CPU_FALLBACK','CPU_FALLBACK')
+            backend=metal_status(work,alias,port)
+            check(backend not in ('CPU_FALLBACK','BACKEND_MISMATCH'),backend)
             yield port,alias,p,start
         finally:
             stop_group(p)
-            say('GIZ_TEST_PROCESS_GROUP_EXIT=PASS','METAL='+metal_status(work))
+            say('GIZ_TEST_PROCESS_GROUP_EXIT=PASS','METAL='+metal_status(work,alias,port))
             samples = work/'memory.jsonl'
             if samples.is_file():
                 records = [json.loads(line) for line in samples.read_text().splitlines() if line]
@@ -207,13 +235,13 @@ def case(idx):
             'Output the 20 names only, one per line. No numbering or commentary.\n'%idx+
             '\n'.join(lines)),labels
 
-def measure(port,alias,idx):
-    prompt,expected = case(idx)
+def measure(port,alias,idx,task=None):
+    prompt,expected = task if task else case(idx)
     body = dict(model=alias,messages=[{'role':'user','content':prompt}],temperature=0,
                 reasoning_effort='off',chat_template_kwargs={'enable_thinking':False},
                 max_tokens=128,stream=True,stream_options={'include_usage':True})
     req = json.dumps(body)
-    conn = http.client.HTTPConnection(HOST,port,timeout=120)
+    conn = http.client.HTTPConnection(HOST,port,timeout=240 if task else 120)
     reasoning = False
     parts, usage, finish, first, last, done = [],{},None,None,None,False
     try:
@@ -224,7 +252,7 @@ def measure(port,alias,idx):
         for _ in range(1024):
             line = r.readline(65537)
             now = CLOCK()
-            check(now-start<150, 'CHAT_TIMEOUT')
+            check(now-start<(270 if task else 150), 'CHAT_TIMEOUT')
             if not line: break
             if not line.startswith(b'data:'): continue
             data = line[5:].strip()
@@ -260,18 +288,18 @@ def measure(port,alias,idx):
                     if words[k:k+1]!=expected[k:k+1]),None))
 
 
-def trial(port,alias,p,start,work,idx):
+def trial(port,alias,p,start,work,idx,task=None):
     # The main thread retains process ownership and checks the provider during a stream.
     phase='WARMUP' if idx==0 else 'CASE'+str(idx)
     vm_sample(p.pid,phase,start,work)
     check(p.poll() is None and listener(port,p.pid),'LOST_TEST_SERVER')
     answers=queue.Queue()
     def worker():
-        try: answers.put(measure(port,alias,idx))
+        try: answers.put(measure(port,alias,idx,task))
         except Exception as e: answers.put(e)
     t=threading.Thread(target=worker,daemon=True)
     t.start()
-    deadline=CLOCK()+155
+    deadline=CLOCK()+(275 if task else 155)
     while True:
         try:
             row=answers.get(timeout=1)
@@ -308,9 +336,92 @@ def run(work,env,giz,model):
         values=[r[key] for r in rows]
         med=statistics.median(values) if all(v is not None for v in values) else 'NA'
         say('GIZ_MEDIAN_'+key.upper()+('_EST' if key=='decode_tps' else '')+'='+str(med))
-    check(metal_status(work) in ('WEIGHTS_LOADED','METAL_SERVER_LOG'),'METAL_EXECUTION_UNCONFIRMED')
+    check(metal_status(work,alias,port) in ('METAL_READY','WEIGHTS_LOADED','METAL_SERVER_LOG'),
+          'METAL_EXECUTION_UNCONFIRMED')
     check(valid==3,'GIZ_OUTPUT_MISMATCH')
     check(all(r['exact_lines'] for r in rows),'GIZ_LINE_FORMAT_MISMATCH')
+
+def shipment_case(n):
+    """Look up three nonconsecutive orders in an unsorted manifest."""
+    rng=random.Random(437+n)
+    ids=rng.sample(range(1000,10000),n)
+    places='Boston London Denver Lisbon Paris Berlin Madrid Dublin Rome Oslo'.split()
+    targets=[n//12,n//2,n-1-n//12]
+    routes=[rng.choice(places) for _ in ids]
+    for i,city in zip(targets,rng.sample(places,3)):
+        routes[i]=city
+    records=['Order %d shipped %d crates to %s by rail.'%(k,rng.randrange(100,999),c)
+             for k,c in zip(ids,routes)]
+    question=('List the destination cities for orders %d, %d and %d in that order. '
+              'Return only three city names, one per line. No numbering or commentary.'
+              %tuple(ids[i] for i in targets))
+    return 'Shipping manifest:\n'+'\n'.join(records)+'\n\n'+question,[routes[i] for i in targets]
+
+def extended_run(work,env,giz,model):
+    report=dict(model=MODEL,revision=REVISION,sha256=FILES['model.safetensors'],
+                version=VERSION,context=LONG_CONTEXT,slots=1,kv=KV,prefill_rows=ROWS,
+                prompts=[],sustained=[],passed=False)
+    def save():
+        (work/'metrics.json').write_text(json.dumps(report,indent=2)+'\n')
+    with server(work,env,giz,model,LONG_CONTEXT) as (port,alias,p,start):
+        args=(port,alias,p,start,work)
+        warm=trial(*args,0)
+        check(warm['correct'],'GIZ_WARMUP_ANSWER')
+        check(metal_status(work,alias,port)=='METAL_READY','METAL_EXECUTION_UNCONFIRMED')
+        report['reported_capacity']=check_context(work,alias,port,LONG_CONTEXT)
+        say('GIZ_WARMUP_83=PASS METAL=METAL_READY')
+        # Estimate the tokenizer's actual cost per row, then validate each
+        # prompt against the usage that came back from the running engine.
+        n,tokens=64,0
+        for i,(target,minimum) in enumerate(((0,1),(3500,3072),(7100,6400)),1):
+            if target:
+                n=round((target-70)*n/max(1,tokens-70))
+                check(65<=n<=1000,'PROMPT_CALIBRATION_FAILED')
+            say('START_MANIFEST='+str(i),'ORDERS='+str(n))
+            row=trial(*args,i,shipment_case(n))
+            tokens=row['prompt_tokens']
+            row.update(orders=n,minimum_input=minimum)
+            report['prompts'].append(row)
+            save()
+            say('ORDERS='+str(n),'PROMPT_TOKENS='+str(tokens),'EXACT='+str(row['exact_lines']),
+                'FIRST_MS='+str(row['ttft_ms']),'TOTAL_MS='+str(row['total_ms']))
+            check(type(tokens) is int and minimum<=tokens<=LONG_CONTEXT-128,'PROMPT_SIZE_UNVERIFIED')
+        rows=report['sustained']
+        say('CONTINUOUS_TEST_SECONDS='+str(SUSTAIN_SECONDS))
+        begin=CLOCK()
+        next_update=30
+        while CLOCK()-begin<SUSTAIN_SECONDS:
+            i=len(rows)%3+1
+            row=trial(*args,i)
+            rows.append(row)
+            elapsed=CLOCK()-begin
+            report['elapsed_s']=round(elapsed,2)
+            save()
+            if elapsed>=next_update:
+                say('ELAPSED_S='+str(round(elapsed)),'REQUESTS='+str(len(rows)),
+                    'EXACT='+str(sum(r['exact_lines'] for r in rows)))
+                next_update+=30
+        vm_sample(p.pid,'END',start,work)
+    report['backend']=metal_status(work,alias,port)
+    save()
+    valid=sum(r['exact_lines'] for r in rows)
+    say('MANIFESTS_EXACT=%d/3'%sum(r['exact_lines'] for r in report['prompts']),
+        'SUSTAINED_EXACT=%d/%d'%(valid,len(rows)),'DURATION_S='+str(report['elapsed_s']))
+    for key in ('ttft_ms','total_ms','decode_tps'):
+        values=[r[key] for r in rows]
+        if any(v is None for v in values):
+            say(key.upper()+'=UNAVAILABLE')
+            continue
+        say(key.upper()+('_EST' if key=='decode_tps' else ''),
+            'MEDIAN='+str(statistics.median(values)),
+            'FIRST3='+str(statistics.median(values[:3])),
+            'LAST3='+str(statistics.median(values[-3:])))
+    check(report['backend']=='METAL_READY','METAL_EXECUTION_UNCONFIRMED')
+    check(all(r['exact_lines'] for r in report['prompts']),'MANIFEST_OUTPUT_MISMATCH')
+    check(len(rows)>=6,'INSUFFICIENT_SUSTAINED_CASES')
+    check(valid==len(rows),'SUSTAINED_OUTPUT_MISMATCH')
+    report['passed']=True
+    save()
 
 def failure_hint(work):
     # Report only fixed diagnostic codes. Do not copy prompts or credentials.
@@ -333,8 +444,9 @@ def failure_hint(work):
                 return
         return
 
-def assets(lab,work):
+def assets(lab,work,cached_only=False):
     model=lab/('qwen35-9b-text-'+REVISION[:10])
+    check(not cached_only or model.is_dir(),'CACHED_MODEL_MISSING')
     model.mkdir(mode=0o700,exist_ok=True)
     check(model.resolve()==model and model.stat().st_uid==os.geteuid()
           and not model.stat().st_mode & 0o022,'CHECK_CACHE_DIRECTORY')
@@ -348,6 +460,7 @@ def assets(lab,work):
         if dest.exists():
             check(digest(dest)==expected,'CACHED_SHA_MISMATCH_'+name)
             continue
+        check(not cached_only,'CACHED_FILE_MISSING_'+name)
         pressure(); idle()
         big=name=='model.safetensors'
         limit=WEIGHT_BYTES if big else 16*1024**2
@@ -387,7 +500,7 @@ def assets(lab,work):
     say('TEXT_ASSETS_SHA256=PASS')
     return model
 
-def bench(lab):
+def bench(lab,extended=False):
     root=lab/'.giz'
     giz=root/'bin/giz'
     check(giz.is_file() and os.access(giz,os.X_OK) and root.resolve() in giz.resolve().parents
@@ -408,11 +521,16 @@ def bench(lab):
         check(re.search(r'Apple\s+M4|\bmetal\b',devices,re.I) and not re.search(
             r'no (?:compatible |available )?(?:metal )?(?:gpu|devices)|metal (?:is )?(?:unavailable|disabled)',
             devices,re.I),'METAL_UNAVAILABLE')
-        say('GIZ_VERSION='+VERSION,'CTX=2048 SLOTS=1 DRAFTS=0 KV='+str(KV),'ROWS='+str(ROWS))
-        model=assets(lab,work)
+        say('GIZ_VERSION='+VERSION,'CTX='+str(LONG_CONTEXT if extended else 2048),
+            'SLOTS=1 DRAFTS=0 KV='+str(KV),'ROWS='+str(ROWS))
+        model=assets(lab,work,cached_only=extended)
         headroom(WEIGHT_BYTES)
-        run(work,env,giz,model)
-        say('QWEN35_9B_TEXT_SMOKE=PASS')
+        if extended:
+            extended_run(work,env,giz,model)
+            say('QWEN35_9B_EXTENDED_TEST=PASS')
+        else:
+            run(work,env,giz,model)
+            say('QWEN35_9B_TEXT_SMOKE=PASS')
     except Exception:
         failure_hint(work)
         raise
@@ -424,20 +542,23 @@ def main():
     check(command('/usr/sbin/sysctl','-n','machdep.cpu.brand_string')=='Apple M4' and
           int(command('/usr/sbin/sysctl','-n','hw.memsize'))>=16*GIB,'CHECK_HARDWARE')
     os.umask(0o077)
-    if len(sys.argv)==1:
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--extended',action='store_true',help='Use cached assets and run 8K tests')
+    parser.add_argument('lab',nargs='?',type=Path)
+    opts=parser.parse_args()
+    if opts.lab is None:
         labs=[d for d in HOME.glob('swarm-gizbench-v1.*') if (d/'.giz/bin/giz').is_file()]
         check(len(labs)==1,'SPECIFY_V1_LAB')
         lab=labs[0]
     else:
-        check(len(sys.argv)==2,'SUPPLY_ONE_V1_LAB')
-        lab=Path(sys.argv[1]).expanduser().absolute()
+        lab=opts.lab.expanduser().absolute()
     check(lab.parent==HOME and lab.name.startswith('swarm-gizbench-v1.') and not lab.is_symlink()
           and lab.is_dir() and lab.stat().st_uid==os.geteuid() and not lab.stat().st_mode & 0o022,
           'CHECK_V1_LAB')
     with (lab/'.qwen35-9b.lock').open('a') as lock:
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: raise Stop('BENCH_ALREADY_RUNNING')
-        bench(lab)
+        bench(lab,opts.extended)
 
 if __name__=='__main__':
     def interrupted(*args): raise KeyboardInterrupt
