@@ -7,6 +7,7 @@ Usage: python3 -I swarm_mac_gizinfer_qwen35_9b.py [--extended] ~/swarm-gizbench-
        python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-top-k PATH_TO_STREAM_RUN
        python3 -I swarm_mac_gizinfer_qwen35_9b.py --workloads ~/swarm-gizbench-v1.XXXX
        python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-rules ~/swarm-gizbench-v1.XXXX
+       python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-gemma PATH_TO_QWEN_WORKLOAD_RUN
 The default 2K smoke test can fetch pinned text assets. The optional 8K run
 and the diagnostic replay use only verified local assets. All inputs are synthetic.
 """
@@ -31,7 +32,7 @@ def digest(path):
     h = hashlib.sha256()
     with path.open('rb') as f:
         # Keep the one preflight hash pass from warming a second copy in the file cache.
-        if path.name.startswith('model.safetensors') and hasattr(fcntl,'F_NOCACHE'):
+        if (path.name.startswith('model.safetensors') or path.suffix=='.gguf') and hasattr(fcntl,'F_NOCACHE'):
             try: fcntl.fcntl(f,fcntl.F_NOCACHE,1)
             except OSError: pass
         for b in iter(lambda: f.read(2**20), b''): h.update(b)
@@ -352,7 +353,8 @@ def trial(port,alias,p,start,work,idx,task=None,capture=False,stream=True,trace=
             break
         except queue.Empty:
             check(CLOCK()<deadline,'CHAT_TIMEOUT')
-            check(p.poll() is None,'GIZ_EXIT_DURING_CHAT')
+            check(p.poll() is None,'LLAMA_EXIT_DURING_CHAT' if isinstance(task,dict) and task.get('gemma')
+                  else 'GIZ_EXIT_DURING_CHAT')
             vm_sample(p.pid,phase,start,work)
     if isinstance(row,Exception): raise row
     pressure(); idle()
@@ -704,7 +706,7 @@ def failure_hint(work):
                 ('METAL_KERNEL',r'(metal|shader).*compil.*(fail|error)'),
                 ('COMPONENT_MISSING',r'component.*(missing|not installed)|offline mode'),
                 ('DOWNLOAD',r'(could not resolve|certificate problem|failed to connect|HTTP [45]\d\d)')]
-    for name in ('giz','devices','fetch','version'):
+    for name in ('llama','giz','devices','fetch','version'):
         path = work/(name+'.log')
         if not path.is_file(): continue
         with path.open('rb') as f:
@@ -870,6 +872,13 @@ def business_request(port,alias,job,trace):
         dict(role='system',content='Answer the user directly and follow their requested format and length.'),
         dict(role='user',content=job['prompt'])],temperature=0,max_tokens=512,stream=False,
         reasoning_effort='off',chat_template_kwargs={'enable_thinking':False})
+    if job.get('gemma'):
+        # llama.cpp uses the template flag and --reasoning off where available.
+        body.pop('reasoning_effort')
+        body['cache_prompt']=False
+        if job.get('warmup'):
+            body['messages']=body['messages'][1:]
+            body['max_tokens']=128
     conn=http.client.HTTPConnection(HOST,port,timeout=210)
     start=CLOCK()
     try:
@@ -1292,6 +1301,231 @@ def business_run(work,env,giz,model,rules=False):
     say('REVIEW='+str(work/'review.txt'))
     say('SWAP_READINGS='+','.join(swap[:8]),'WORKLOAD_SUITE_COMPLETE=YES PRODUCTION_CERTIFIED=NO')
 
+# Local replay of the completed Qwen workload suite on the Mac's installed Gemma stack.
+GEMMA_FILE='gemma-4-E4B_q4_0-it.gguf'
+GEMMA_SHA='676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee'
+LLAMA_PATH=Path('/Applications/Swarm.app/Contents/MacOS/runtime/current/llama-server')
+
+def gemma_model():
+    directories=[HOME/'Library/Application Support'/name/'models' for name in ('EdgeSwarm','Swarm')]
+    directories.append(HOME/'swarm-model-benchmarks/gemma4-e4b')
+    seen=set()
+    for folder in directories:
+        if not folder.is_dir(): continue
+        for model in [folder/GEMMA_FILE]+list(folder.glob('*/'+GEMMA_FILE)):
+            if not model.is_file() or model.resolve() in seen: continue
+            seen.add(model.resolve())
+            pressure(); idle()
+            if digest(model)==GEMMA_SHA: return model
+    raise Stop('GEMMA_LOCAL_SHA_MISMATCH' if seen else 'GEMMA_LOCAL_GGUF_MISSING')
+
+def read_qwen_workloads(prior):
+    check(prior.name.startswith('qwen35-9b-run.') and prior.is_dir() and not prior.is_symlink()
+          and prior.stat().st_uid==os.geteuid(),'CHECK_QWEN_WORKLOAD_RUN')
+    path=prior/'metrics.json'
+    check(path.is_file() and not path.is_symlink() and path.stat().st_size<8*2**20,'QWEN_METRICS_MISSING')
+    raw=path.read_bytes()
+    ref=json.loads(raw)
+    expected=dict(suite='swarm-local-workloads-v1',model=MODEL,revision=REVISION,version=VERSION,
+                  context=LONG_CONTEXT,kv=KV,slots=1,temperature=0,max_tokens=512)
+    jobs=business_cases()
+    check(ref.get('complete') is True and all(ref.get(k)==v for k,v in expected.items()),
+          'QWEN_WORKLOAD_SETTINGS_CHANGED')
+    check(ref.get('cases')==jobs and len(ref.get('results',[]))==60,'QWEN_CASES_OR_COUNT_CHANGED')
+    folder=prior/'responses'
+    check(folder.is_dir() and not folder.is_symlink(),'MISSING_QWEN_RESPONSES')
+    for repeat in (1,2):
+        order=list(jobs)
+        random.Random(1900+repeat).shuffle(order)
+        for i,job in enumerate(order):
+            row=ref['results'][(repeat-1)*len(jobs)+i]
+            name='%d-%s.json'%(repeat,job['id'])
+            check((row['repeat'],row['id'],row['lane'],row['response_file'])==
+                  (repeat,job['id'],job['lane'],name),'QWEN_CASE_ORDER_CHANGED')
+            path=folder/name
+            check(path.is_file() and not path.is_symlink() and path.stat().st_size<=1048576,
+                  'MISSING_QWEN_TRACE_'+name)
+            data=path.read_bytes()
+            check(hashlib.sha256(data).hexdigest()==row['response_sha256'],'QWEN_TRACE_DIGEST_'+name)
+            obj=json.loads(data)
+            choice=obj['choices'][0]
+            m=choice['message']
+            text=m.get('content') or ''
+            reasoning=bool(m.get('reasoning') or m.get('reasoning_content') or '<think>' in text)
+            check(len(obj['choices'])==1 and text==row['text'] and choice.get('finish_reason')==row['finish']
+                  and reasoning==row['reasoning'] and type(row['total_ms']) in (float,int)
+                  and 0<row['total_ms']<float('inf') and score_job(job,row)==row['grade'],
+                  'QWEN_TRACE_OR_SCORE_CHANGED_'+name)
+    ref['metrics_sha256']=hashlib.sha256(raw).hexdigest()
+    say('QWEN_SAVED_RESPONSES_VERIFIED=60/60 PROMPTS_ORDER_AND_GRADES=PASS')
+    return ref
+
+def gemma_ready(work,port):
+    data=(work/'llama.log').read_text(errors='replace')
+    check('metal' in data.lower() and re.search(
+        r'offloaded [1-9]\d*/\d+ layers to GPU|Metal\S*\s+model buffer size\s*=\s*[1-9]',data,re.I)
+        and not re.search(r'fall(?:ing)? back to cpu|cpu[- ]only (mode|inference)|'
+                          r'metal (?:is )?(?:unavailable|disabled|not supported)',data,re.I),
+        'LLAMA_METAL_OFFLOAD_UNCONFIRMED')
+    sizes=[int(x) for x in re.findall(r'\bn_ctx_(?:slot|per_seq)\s*=\s*(\d+)',data)]
+    try:
+        slots=local_json(port,'/slots')
+    except (OSError,ValueError,http.client.HTTPException):
+        slots=None
+    if isinstance(slots,list):
+        check(len(slots)==1,'LLAMA_SLOT_MISMATCH')
+        if type(slots[0].get('n_ctx')) is int: sizes.append(slots[0]['n_ctx'])
+    check(sizes and all(n==LONG_CONTEXT for n in sizes),'LLAMA_CONTEXT_UNCONFIRMED')
+
+@contextlib.contextmanager
+def gemma_server(work,model):
+    env=dict(BASE,HOME=str(work),TMPDIR=str(work/'tmp'),LLAMA_OFFLINE='1')
+    tool(work,env,'options',[LLAMA_PATH,'--help'],30)
+    help_text=(work/'options.log').read_text(errors='replace')
+    port=free_port()
+    alias='bench'+secrets.token_hex(5)
+    cmd=[LLAMA_PATH,'--model',model,'--alias',alias,'--host',HOST,'--port',str(port),
+         '--ctx-size',str(LONG_CONTEXT),'--parallel','1','--threads','8','--n-gpu-layers','999',
+         '--cache-type-k','f16','--cache-type-v','f16','--ubatch-size',str(ROWS),'--jinja']
+    if re.search(r'--reasoning(?:[ ,=]|$)',help_text,re.M): cmd+=['--reasoning','off']
+    if '--cache-ram' in help_text: cmd+=['--cache-ram','0']
+    if '--no-webui' in help_text: cmd+=['--no-webui']
+    pressure(); idle()
+    say('START=llama.cpp','PORT='+str(port),'CTX=8192 SLOTS=1 KV=f16 CACHE_PROMPT=false')
+    start=CLOCK()
+    vm_sample(-1,'BASE',start,work)
+    with (work/'llama.log').open('wb') as log:
+        p=sp.Popen(cmd,cwd=work,env=env,stdin=sp.DEVNULL,stdout=log,
+                   stderr=sp.STDOUT,start_new_session=True)
+        try:
+            while CLOCK()-start<300:
+                check(p.poll() is None,'LLAMA_STARTUP_RC_'+str(p.returncode))
+                vm_sample(p.pid,'LOAD',start,work)
+                try:
+                    if listener(port,p.pid):
+                        data=local_json(port,'/v1/models',1)
+                        if any(row.get('id')==alias for row in data.get('data',[])): break
+                except (OSError,ValueError,http.client.HTTPException): pass
+                time.sleep(1)
+            else: raise Stop('LLAMA_MODEL_LOAD_TIMEOUT')
+            say('MODELS_READY_S=%.2f'%(CLOCK()-start))
+            gemma_ready(work,port)
+            yield port,alias,p,start
+        finally:
+            stop_group(p)
+            say('LLAMA_TEST_PROCESS_GROUP_EXIT=PASS')
+
+def matched_results(work,ref,report):
+    jobs=report['cases']
+    qrows,grows=ref['results'],report['results']
+    check(len(qrows)==len(grows)==60 and all(
+        (a['id'],a['lane'],a['repeat'])==(b['id'],b['lane'],b['repeat'])
+        for a,b in zip(qrows,grows)),'WORKLOAD_PAIR_MISMATCH')
+    report['summary']=business_summary(jobs,grows)
+    matched=report['comparison']={}
+    def wins(rows): return sum(r['grade']['ok'] for r in rows)
+    def med(rows): return round(statistics.median(r['total_ms'] for r in rows),2)
+    for lane in list(dict.fromkeys(j['lane'] for j in jobs))+['structured']:
+        if lane=='rewrite': continue
+        def in_group(r): return r['lane']!='rewrite' if lane=='structured' else r['lane']==lane
+        a,b=[list(filter(in_group,rows)) for rows in (qrows,grows)]
+        pairs=[(x['grade']['ok'],y['grade']['ok']) for x,y in zip(a,b)]
+        entry=matched[lane]=dict(requests=len(a),qwen=wins(a),gemma=wins(b),
+            qwen_only=pairs.count((True,False)),gemma_only=pairs.count((False,True)),
+            both_failed=pairs.count((False,False)),qwen_ms=med(a),gemma_ms=med(b))
+        say('COMPARE='+lane.upper(),'QWEN=%d/%d'%(wins(a),len(a)),'GEMMA=%d/%d'%(wins(b),len(b)),
+            'QWEN_ONLY='+str(entry['qwen_only']),'GEMMA_ONLY='+str(entry['gemma_only']),
+            'BOTH_MISSED='+str(entry['both_failed']),
+            'MEDIAN_MS_QWEN_GEMMA='+str((med(a),med(b))))
+    for engine,rows in [('QWEN',qrows),('GEMMA',grows)]:
+        drafts=[r for r in rows if r['lane']=='rewrite']
+        dispatch=[r['grade'] for r in rows if r['lane']=='dispatch']
+        say(engine,'ALL_60_WALL_S=%.2f'%(sum(r['total_ms'] for r in rows)/1000),
+            'DISPATCH_MISSING='+str(sum(len(g['missing']) for g in dispatch)),
+            'EXTRA='+str(sum(len(g['extra']) for g in dispatch)),
+            'DUPLICATED='+str(sum(len(g['duplicates']) for g in dispatch)),
+            'UNREADABLE='+str(sum(not g['readable'] for g in dispatch)))
+        say(engine,'DRAFT_BASIC_CHECKS=%d/10'%sum(r['grade']['screen_ok'] for r in drafts),
+            'DRAFT_MEDIAN_MS='+str(med(drafts)),'HUMAN_REVIEW_NEEDED=YES')
+    by_id={j['id']:j for j in jobs}
+    notes=['Paired local evaluation. Inspect drafts for facts, qualifications, tone and invented commitments.']
+    for a,b in zip(qrows,grows):
+        job=by_id[a['id']]
+        if job['lane']=='rewrite':
+            notes.extend(['',a['id']+' pass '+str(a['repeat']),job['prompt']])
+            if a['repeat']==1 and a['id'] in ('rewrite2','rewrite5'):
+                say('GEMMA_DRAFT='+a['id'],json.dumps(b['text'][:500]))
+        elif a['grade']['ok'] and b['grade']['ok']: continue
+        else:
+            notes.extend(['',a['id']+' pass '+str(a['repeat']),job['prompt'],
+                          'Expected '+json.dumps(job['want'])])
+        for engine,row in [('Qwen',a),('Gemma',b)]:
+            notes.extend([engine+' '+json.dumps(row['grade']['issues']),row['text']])
+    (work/'review.txt').write_text('\n'.join(notes)+'\n')
+    say('PAIRED_REVIEW='+str(work/'review.txt'))
+
+def compare_gemma(lab,prior):
+    ref=read_qwen_workloads(prior)
+    check(LLAMA_PATH.is_file() and os.access(LLAMA_PATH,os.X_OK),'SWARM_LLAMA_NOT_FOUND')
+    say('PROVIDER='+idle())
+    check(shutil.disk_usage(lab).free>2*GIB,'LOW_DISK_SPACE')
+    model=gemma_model()
+    exe_sha=digest(LLAMA_PATH)
+    say('MODEL='+GEMMA_FILE,'MODEL_SHA256=PASS','LLAMA_BINARY_SHA256='+exe_sha)
+    headroom(model.stat().st_size)
+    work=Path(tempfile.mkdtemp(dir=lab,prefix='gemma4-e4b-run.'))
+    say('RUN='+str(work))
+    (work/'tmp').mkdir()
+    traces=work/'responses'
+    traces.mkdir()
+    jobs=business_cases()
+    lookup={j['id']:j for j in jobs}
+    report=dict(suite='swarm-local-workloads-v1',model=GEMMA_FILE,model_sha256=GEMMA_SHA,
+                engine='llama.cpp',binary_sha256=exe_sha,context=LONG_CONTEXT,kv='f16',slots=1,
+                temperature=0,max_tokens=512,cache_prompt=False,reference=prior.name,
+                reference_sha256=ref['metrics_sha256'],cases=jobs,results=[],
+                complete=False,production_certified=False)
+    def save():
+        tmp=work/'metrics.tmp'
+        tmp.write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
+        tmp.replace(work/'metrics.json')
+    save()
+    try:
+        with gemma_server(work,model) as (port,alias,p,start):
+            args=port,alias,p,start,work
+            warm=trial(*args,0,task=dict(prompt=case(0)[0],gemma=True,warmup=True),
+                       stream=False,trace=work/'warmup.json')
+            check(warm['text'].strip()=='83' and warm['finish']=='stop' and not warm['reasoning'],
+                  'GEMMA_WARMUP_CHECK')
+            say('GEMMA_WARMUP_83=PASS METAL=OFFLOAD_CONFIRMED SERVER_CONTEXT=8192')
+            report['warmup']=warm
+            for i,base in enumerate(ref['results'],1):
+                job=lookup[base['id']]
+                name=base['response_file']
+                row=trial(*args,i,task=dict(prompt=job['prompt'],gemma=True),stream=False,trace=traces/name)
+                row.update(id=job['id'],lane=job['lane'],repeat=base['repeat'],response_file=name)
+                row['grade']=score_job(job,row)
+                report['results'].append(row)
+                save()
+                if row['grade']['issues']:
+                    say('CHECK='+job['id'],'PASS_NO='+str(base['repeat']),'ISSUES='+','.join(row['grade']['issues']))
+                if i%5==0: say('GEMMA_REQUESTS=%d/60'%i)
+            vm_sample(p.pid,'END',start,work)
+            gemma_ready(work,port)
+    except Exception:
+        failure_hint(work)
+        raise
+    samples=[json.loads(line) for line in (work/'memory.jsonl').read_text().splitlines()]
+    swap=list(dict.fromkeys(x['swap_used'] for x in samples))
+    report.update(swap_readings=swap,metal='offloaded',max_group_rss_mib=max(x['group_rss_mib'] for x in samples))
+    say('SAMPLED_MAX_GROUP_RSS_MIB='+str(report['max_group_rss_mib']),'SWAP_READINGS='+','.join(swap[:8]))
+    check(digest(prior/'metrics.json')==ref['metrics_sha256'],'QWEN_METRICS_CHANGED_DURING_RUN')
+    check(digest(LLAMA_PATH)==exe_sha,'LLAMA_BINARY_CHANGED_DURING_RUN')
+    matched_results(work,ref,report)
+    report['complete']=True
+    save()
+    say('SAME_PROMPTS_AND_ORDER=PASS GEMMA_COMPARISON_COMPLETE=YES PRODUCTION_CERTIFIED=NO')
+
 def bench(lab,extended=False,replay=None,paired=False,workloads=False):
     root=lab/'.giz'
     giz=root/'bin/giz'
@@ -1341,7 +1575,8 @@ def bench(lab,extended=False,replay=None,paired=False,workloads=False):
         raise
 
 def main():
-    say('=== SWARM MAC GIZINFER QWEN3.5 9B ===')
+    say('=== SWARM MAC GEMMA 4 E4B / QWEN3.5 9B ===' if '--compare-gemma' in sys.argv
+        else '=== SWARM MAC GIZINFER QWEN3.5 9B ===')
     check(platform.system()=='Darwin' and platform.machine()=='arm64'
           and os.geteuid()!=0,'USE_APPLE_SILICON_MAC')
     check(command('/usr/sbin/sysctl','-n','machdep.cpu.brand_string')=='Apple M4' and
@@ -1349,6 +1584,8 @@ def main():
     os.umask(0o077)
     parser=argparse.ArgumentParser(description=__doc__)
     modes=parser.add_mutually_exclusive_group()
+    modes.add_argument('--compare-gemma',type=Path,metavar='QWEN_WORKLOAD_RUN',
+                       help='Replay the saved 60 business tasks locally with the installed Gemma 4 E4B and llama.cpp')
     modes.add_argument('--compare-rules',action='store_true',help='Compare direct decisions with fact extraction and local business rules')
     modes.add_argument('--workloads',action='store_true',help='Run 30 local business cases twice on the cached model')
     modes.add_argument('--extended',action='store_true',help='Use cached assets and run 8K tests')
@@ -1360,7 +1597,7 @@ def main():
                        help='Audit response bodies and compare JSON at temperature zero with and without top_k=1')
     parser.add_argument('lab',nargs='?',type=Path)
     opts=parser.parse_args()
-    source=opts.compare_kv or opts.compare_stream or opts.compare_top_k
+    source=opts.compare_kv or opts.compare_stream or opts.compare_top_k or opts.compare_gemma
     if source is not None:
         check(opts.lab is None,'SPECIFY_ONLY_PREVIOUS_RUN')
         prior=source.expanduser().absolute()
@@ -1377,7 +1614,9 @@ def main():
     with (lab/'.qwen35-9b.lock').open('a') as lock:
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: raise Stop('BENCH_ALREADY_RUNNING')
-        if opts.compare_rules:
+        if opts.compare_gemma is not None:
+            compare_gemma(lab,prior)
+        elif opts.compare_rules:
             bench(lab,workloads='rules')
         elif opts.workloads:
             bench(lab,workloads=True)
