@@ -3,7 +3,7 @@
 Package via the existing Mac builder. Only --prerelease can publish, never update manifests.
 """
 import argparse, base64, contextlib, fcntl, hashlib, http.client, http.server, json
-import os, platform, re, shutil, statistics, subprocess as sp, sys, tempfile, time, types
+import os, platform, re, shutil, statistics, subprocess as sp, sys, tarfile, tempfile, time, types
 from pathlib import Path
 
 REPO = "Jpru20/edgeswarm-unified-node"
@@ -396,21 +396,99 @@ fn main() {
 }
 """
 
-def verify_signature(root,repo,archive,sig):
+def verify_signature(root,repo,archive,sig,build):
+    check(digest(repo/"src-tauri/tauri.conf.json")=="87921cc2002d204d5bd9252e9844a75231d1af8fe614fdc16f0dada522ecbcee","UPDATER_CONFIG_CHANGED")
     conf=json.loads((repo/"src-tauri/tauri.conf.json").read_text())
     pub=root/"public-key.txt"
     pub.write_bytes(base64.b64decode(conf["plugins"]["updater"]["pubkey"].strip(),validate=True))
     signed=root/"signature.txt"
     signed.write_bytes(base64.b64decode(sig.read_bytes().strip(),validate=True))
-    deps=root/"build/release"
+    deps=build/"release"
     libs=list(deps.rglob("libminisign_verify-*.rlib"))
     check(len(libs)==1,"MINISIGN_VERIFY_DEPENDENCY")
     src=root/"verify.rs"
     src.write_text(VERIFY_RS)
     exe=root/"verify-signature"
-    run(root,"VERIFIER",["rustc","--edition=2021",src,"--extern","minisign_verify="+str(libs[0]),
+    run(root,"VERIFIER",["rustc","--edition=2021","-C","panic=abort",src,"--extern","minisign_verify="+str(libs[0]),
                          "-L","dependency="+str(libs[0].parent),"-o",exe])
     run(root,"UPDATE_SIGNATURE",[exe,pub,signed,archive])
+
+def runtime_manifest(folder):
+    return {f.name:digest(f) for f in folder.iterdir()
+            if f.is_file() and (f.name=="llama-server" or f.name.endswith(".dylib"))}
+
+def verify_runtime(proof,b,packed):
+    # The source hash is the pin used by the Metal replay and the packager.
+    # The latter ad-hoc signs each Mach-O after copying it into Swarm.app.
+    # Replay that exact operation on disposable copies only. Never accept a
+    # new runtime solely on the strength of the hash printed in the build log.
+    tested=b.LLAMA_PATH.parent
+    check(digest(tested/"llama-server")==LLAMA,"RUNTIME_INPUT_CHANGED")
+    before=runtime_manifest(tested)
+    after=runtime_manifest(packed)
+    check(set(before)==set(after),"RUNTIME_FILE_SET_CHANGED")
+    original=hashlib.sha256(json.dumps(before,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+    say("SOURCE_RUNTIME_SHA256="+before["llama-server"],
+        "MATCHES_V180_FILES="+str(original=="9cd4e5bbf3205a6da0e9b35742fb076c13aaf9b580bd35602ce7b9f78bdb94ce"))
+    changed=0
+    with tempfile.TemporaryDirectory(dir=proof,prefix="sign-check.") as folder:
+        for name in sorted(before,key=lambda n:n!="llama-server"):
+            signed=packed/name
+            check(signed.is_file() and not signed.is_symlink(),"INVALID_RUNTIME_FILE_"+name)
+            if before[name]!=after[name]:
+                tmp=Path(folder)/name
+                shutil.copyfile(tested/name,tmp)
+                check(digest(tmp)==before[name],"SOURCE_CHANGED_"+name)
+                run(proof,"ADHOC_COPY_"+name,["/usr/bin/codesign","--force","--sign","-","--timestamp=none",tmp])
+                check(digest(tmp)==after[name],"SIGNED_BYTES_MISMATCH_"+name)
+                changed+=1
+            get("/usr/bin/codesign","--verify","--strict",signed)
+    check(runtime_manifest(packed)==after,"BUNDLED_RUNTIME_CHANGED_DURING_CHECK")
+    say("SIGNED_RUNTIME_REPRODUCED=PASS","FILES="+str(len(after)),"RE_SIGNED="+str(changed),
+        "PACKAGED_SHA256="+after["llama-server"])
+
+def app_manifest(app):
+    check(app.is_dir() and not app.is_symlink(),"MISSING_APP")
+    files={}
+    for path in app.rglob("*"):
+        check(not path.is_symlink(),"UNEXPECTED_APP_SYMLINK")
+        if path.is_dir(): continue
+        check(path.is_file(),"UNEXPECTED_APP_ENTRY")
+        files[str(path.relative_to(app))]=(path.stat().st_size,digest(path),bool(path.stat().st_mode & 0o111))
+    check("Contents/MacOS/runtime/current/llama-server" in files,"APP_RUNTIME_MISSING")
+    return files
+
+def verify_archive(archive,expected):
+    # Compare every file without extracting the archive or executing any payload.
+    seen=set()
+    with tarfile.open(archive,mode="r:gz") as tf:
+        for entry in tf:
+            parts=entry.name.split("/")
+            check(parts[0]=="Swarm.app" and not set(parts).intersection({"..",".",""}),"ARCHIVE_PATH")
+            if entry.isdir(): continue
+            name="/".join(parts[1:])
+            check(entry.isfile() and name in expected and name not in seen,"ARCHIVE_ENTRY")
+            size,sha,executable=expected[name]
+            check(entry.size==size and bool(entry.mode & 0o111)==executable,"ARCHIVE_MODE_OR_SIZE_"+name)
+            h=hashlib.sha256()
+            with tf.extractfile(entry) as src:
+                for chunk in iter(lambda:src.read(1048576),b""): h.update(chunk)
+            check(h.hexdigest()==sha,"ARCHIVE_HASH_"+name)
+            seen.add(name)
+    check(seen==set(expected),"ARCHIVE_INCOMPLETE")
+    say("UPDATER_MATCHES_APP=PASS","FILES="+str(len(seen)))
+
+def verify_dmg(proof,dmg,expected):
+    mount=Path(tempfile.mkdtemp(prefix="swarm-dmg-check.",dir=proof))
+    run(proof,"DMG_MOUNT",["/usr/bin/hdiutil","attach","-readonly","-nobrowse","-mountpoint",mount,dmg])
+    try:
+        app=mount/"Swarm.app"
+        check(app_manifest(app)==expected,"DMG_APP_MISMATCH")
+        run(proof,"DMG_APP_SIGNATURE",["/usr/bin/codesign","--verify","--deep","--strict",app])
+    finally:
+        run(proof,"DMG_DETACH",["/usr/bin/hdiutil","detach",mount])
+        if mount.exists(): mount.rmdir()
+    say("DMG_MATCHES_APP=PASS")
 
 def package(root,repo,b):
     config=Path(os.environ.get("SWARM_MAC_RELEASE_ENV",HOME/"edgeswarm-unified-node/.env.release.local"))
@@ -430,35 +508,56 @@ def package(root,repo,b):
     say("SIGNING=TAURI_LOCAL_PASSWORD_PROMPT_AFTER_APP_SEAL")
     log=run(root,"SIGNED_BUILD",["bash","scripts/build-macos-release.sh",config,root/"build",REV],
             cwd=repo,env=env,timeout=5400)
+    return verify_package(root,repo,b,Path(tempfile.mkdtemp(dir=root,prefix="release-check.")))
+
+def verify_package(root,repo,b,proof):
+    log=root/"SIGNED_BUILD.log"
     buildlog=log.read_text(errors="replace")
-    for mark in ("MACOS_APP_BUNDLE_SIGNATURE=PASS","MACOS_RELEASE_BUILD_COMPLETE=PASS","DMG_PAYLOAD_RUNTIME_MATCH=PASS"):
-        check(mark in buildlog,"MISSING_"+mark.split("=")[0])
+    marks=buildlog.splitlines()
+    for mark in ("SOURCE_COMMIT="+REV,"RELEASE_CONFIG_VALID=PASS","APP_PAYLOAD_CONFIG_VERIFIED=PASS",
+                 "MACOS_LLAMA_RUNTIME_SHA256="+LLAMA,"MACOS_BUNDLED_LLAMA_RUNTIME=PASS",
+                 "MACOS_APP_BUNDLE_SIGNATURE=PASS","MACOS_FINAL_UPDATER_ARCHIVE=PASS",
+                 "MACOS_RELEASE_BUILD_COMPLETE=PASS","DMG_PAYLOAD_RUNTIME_MATCH=PASS"):
+        check(mark in marks,"MISSING_"+mark.split("=")[0])
     bundle=root/"build/release/bundle"
     app=bundle/"macos/Swarm.app"
     archive=bundle/"macos/Swarm.app.tar.gz"
     sig=bundle/"macos/Swarm.app.tar.gz.sig"
     dmg=bundle/"dmg/Swarm_1.9.0_arm64.dmg"
+    files=[archive,sig,dmg]
+    for f in files:
+        check(f.is_file() and f.resolve()==f and f.stat().st_size>0,"MISSING_ARTIFACT")
+    hashes={f.name:digest(f) for f in files}
+    check("DMG_SHA256="+hashes[dmg.name] in marks,"DMG_CHANGED")
     check(get("/usr/libexec/PlistBuddy","-c","Print :CFBundleShortVersionString",app/"Contents/Info.plist")=="1.9.0","APP_VERSION")
-    run(root,"APP_SIGNATURE",["codesign","--verify","--deep","--strict",app])
+    run(proof,"APP_SIGNATURE",["/usr/bin/codesign","--verify","--deep","--strict",app])
     binaries=app/"Contents/MacOS"
     for name in ("edgeswarm-unified-node","edgeswarm-node-headless","edgeswarm-node-supervisor-macos",
                  "edgeswarm-credential-broker-macos","runtime/current/llama-server"):
         path=binaries/name
         check(get("lipo","-archs",path)=="arm64","ARCH_"+path.name)
         say("BINARY="+path.name,"SHA256="+digest(path))
-    check(digest(binaries/"runtime/current/llama-server")==LLAMA,"BUNDLED_RUNTIME_CHANGED")
-    verify_signature(root,repo,archive,sig)
-    files=[archive,sig,dmg]
+    node=digest(binaries/"edgeswarm-unified-node")
+    packaged=digest(binaries/"runtime/current/llama-server")
+    for key,value in (("CANONICAL_RUNTIME_SHA256",node),("DMG_PAYLOAD_SHA256",node),
+                      ("MACOS_FINAL_APP_LLAMA_SHA256",packaged),("MACOS_FINAL_UPDATER_LLAMA_SHA256",packaged)):
+        check(key+"="+value in marks,"BUILD_LOG_MISMATCH_"+key)
+    verify_runtime(proof,b,binaries/"runtime/current")
+    verify_signature(proof,repo,archive,sig,root/"build")
+    expected=app_manifest(app)
+    verify_archive(archive,expected)
+    verify_dmg(proof,dmg,expected)
     for f in files:
-        check(f.is_file() and not f.is_symlink() and f.stat().st_size>0,"MISSING_ARTIFACT")
-        say("FILE="+f.name,"SHA256="+digest(f))
-    return files
+        check(hashes[f.name]==digest(f),"ARTIFACT_CHANGED_"+f.name)
+        say("FILE="+f.name,"SHA256="+hashes[f.name])
+    return files,hashes
 
-def publish(root,files):
+def publish(root,files,checksums):
     # Only the three beta artifacts. No latest flag, signing keys, updates or API switches.
     check(shutil.which("gh"),"GH_REQUIRED_TO_PUBLISH")
-    checksums={f.name:digest(f) for f in files}
-    get("gh","auth","status","--hostname","github.com")
+    check(checksums=={f.name:digest(f) for f in files},"VERIFIED_ARTIFACT_CHANGED")
+    try: get("gh","auth","status","--hostname","github.com")
+    except sp.CalledProcessError: raise Stop("GH_AUTH_REQUIRED") from None
     check(not get("git","ls-remote","--tags",REMOTE,"refs/tags/"+TAG),"EXISTING_TAG")
     check(get("git","ls-remote",REMOTE,"refs/heads/"+BRANCH).split()[0]==REV,"CANDIDATE_MOVED")
     gh=["gh","release"]
@@ -524,9 +623,78 @@ def checkout(resume):
     say("BENCH_SHA256=PASS")
     return root,repo,b
 
+def verify_saved_quality(b,work,proof):
+    import random
+    meta=json.loads((work/"metrics.json").read_bytes())
+    check(meta.get("commit")==REV and meta.get("quality_met") is True and meta.get("regressions")==[],
+          "UNQUALIFIED_REPLAY")
+    rows=meta["results"]
+    replies=(work/"node-replies.jsonl").read_text().splitlines()
+    check(len(rows)==len(replies)==60,"INCOMPLETE_REPLAY")
+    jobs=[]
+    for seed in (1901,1902):
+        order=b.business_cases()
+        random.Random(seed).shuffle(order)
+        jobs.extend(order)
+    for i,(job,row,line) in enumerate(zip(jobs,rows,replies),1):
+        stream=i>30
+        obj=job["lane"] in OBJECTS
+        array=job["lane"]=="dispatch"
+        name="%02d-%s"%(i,job["id"])
+        req=json.loads((work/(name+".request.json")).read_bytes())
+        schema={"type":"object"} if obj else {"type":"array"} if array else None
+        check(req["model"]=="local-model" and req["messages"]==[dict(role="user",content=job["prompt"])]
+              and req["stream"] is stream and req["max_tokens"]==512 and req.get("json_schema")==schema
+              and "response_format" not in req and req.get("cache_prompt") is False
+              and req["chat_template_kwargs"]["enable_thinking"] is False,"SAVED_REQUEST_"+name)
+        text,finish,thinking=raw_reply((work/(name+(".sse" if stream else ".json"))).read_bytes(),stream)
+        check((row["id"],row["lane"],row["stream"],row["object_schema"],row["array_schema"],
+               row["text"],row["finish"],row["reasoning"])==
+              (job["id"],job["lane"],stream,obj,array,text,finish,thinking),"SAVED_REPLY_"+name)
+        out=json.loads(line)
+        check(out["answer"]==(json.loads(text) if obj else {"response":text.strip()})
+              and out["stream"] is stream and out["finish"]==finish
+              and (not stream or out["chunks"]==text),"SAVED_NODE_"+name)
+        row["grade"]=b.score_job(job,row)
+    check(report(b,proof,rows),"REPLAY_REGRESSION")
+    check(json.loads((proof/"metrics.json").read_bytes())==meta,"SAVED_GRADE_CHANGED")
+    say("SAVED_WIRE_AND_GRADES=60/60")
+
+def existing_build(path):
+    if re.fullmatch(r"[a-f0-9]{64}",str(path)):
+        matches=[]
+        for folder in HOME.glob("swarm-v190-macos-json.*"):
+            node=folder/"build/release/bundle/macos/Swarm.app/Contents/MacOS/edgeswarm-unified-node"
+            if (node.is_file() and node.resolve()==node and digest(node)==str(path)
+                    and (folder/"SIGNED_BUILD.log").is_file() and (folder/"replay/metrics.json").is_file()):
+                matches.append(folder)
+        check(len(matches)==1,"EXACT_BUILD_MATCHES_"+str(len(matches)))
+        path=matches[0]
+    root=path.expanduser().absolute()
+    check(root.parent==HOME and root.name.startswith("swarm-v190-macos-json."),"INVALID_BUILD_LOCATION")
+    for d in (root,root/"source",root/"build",root/"replay"):
+        check(d.is_dir() and d.resolve()==d and d.stat().st_uid==os.geteuid()
+              and not d.stat().st_mode & 0o022,"INVALID_BUILD_DIRECTORY")
+    repo=root/"source"
+    check(get("git","rev-parse","HEAD",cwd=repo)==REV and get("git","remote","get-url","origin",cwd=repo)==REMOTE,
+          "SOURCE_PIN")
+    # Tauri generates native icons after the source gate.
+    modified=get("git","diff","--name-only",REV,"--",cwd=repo).splitlines()
+    check(all(f.startswith("src-tauri/icons/") for f in modified),"BUILD_SOURCE_CHANGED")
+    check((root/"SIGNED_BUILD.log").is_file() and (root/"build/release/bundle/macos/Swarm.app").is_dir(),
+          "NO_SIGNED_BUILD")
+    b=harness(repo)
+    proof=Path(tempfile.mkdtemp(dir=root,prefix="release-check."))
+    say("VERIFY_EXISTING_BUILD="+str(root),"REV="+REV)
+    say("PROOF="+str(proof))
+    verify_saved_quality(b,root/"replay",proof)
+    files,hashes=verify_package(root,repo,b,proof)
+    return proof,files,hashes
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--prerelease",action="store_true")
+    parser.add_argument("--verify-built",type=Path,help="Verify by build directory or app executable SHA256 without rebuilding or rerunning inference")
     parser.add_argument("--resume",type=Path,help="Reuse a clean checkout and Cargo build after a test stop")
     parser.add_argument("--compare-replay",type=Path,help="Compare all wire requests with the previous complete replay")
     parser.add_argument("--diagnose",type=Path,help="Inspect a saved replay without inference or writes")
@@ -534,29 +702,33 @@ def main():
     opt=parser.parse_args()
     check(platform.system()=="Darwin" and platform.machine()=="arm64","APPLE_SILICON_REQUIRED")
     if opt.diagnose is not None:
-        check(not opt.prerelease and not opt.resume and not opt.baseline and not opt.compare_replay,"DIAGNOSE_ONLY")
+        check(not opt.prerelease and not opt.resume and not opt.baseline and not opt.compare_replay and not opt.verify_built,"DIAGNOSE_ONLY")
         work=opt.diagnose.expanduser().absolute()
         check(work.parent.parent==HOME and work.parent.name.startswith("swarm-v190-macos-json.")
               and work.name.startswith("replay") and work.resolve()==work,"REPLAY_LOCATION")
         saved_diagnostics(harness(work.parent/"source"),work)
         return
-    check(opt.baseline is not None,"BASELINE_REQUIRED")
-    check(sys.stdin.isatty(),"LOCAL_TERMINAL_REQUIRED_FOR_TAURI")
     for var in ("TAURI_SIGNING_PRIVATE_KEY","TAURI_SIGNING_PRIVATE_KEY_PATH","TAURI_SIGNING_PRIVATE_KEY_PASSWORD"):
         os.environ.pop(var,None)
     os.umask(0o022)  # Build distributable modes inside a private mkdtemp directory.
     for var in ("GIT_DIR","GIT_WORK_TREE","GIT_INDEX_FILE","CARGO_BUILD_TARGET"):
         check(not os.environ.get(var),"UNSET_"+var)
-    root,repo,b=checkout(opt.resume)
-    try:
-        exe=rust_tests(root,repo)
-        ok=benchmark(b,root,exe,opt.baseline.expanduser().absolute(),opt.compare_replay)
-        check(ok,"REGRESSION_REVIEW_BEFORE_BUILD")
-        files=package(root,repo,b)
-    except b.Stop as e: raise Stop(str(e)) from None
+    if opt.verify_built:
+        check(not opt.resume and not opt.baseline and not opt.compare_replay,"EXISTING_BUILD_ONLY")
+        root,files,hashes=existing_build(opt.verify_built)
+    else:
+        check(opt.baseline is not None,"BASELINE_REQUIRED")
+        check(sys.stdin.isatty(),"LOCAL_TERMINAL_REQUIRED_FOR_TAURI")
+        root,repo,b=checkout(opt.resume)
+        try:
+            exe=rust_tests(root,repo)
+            ok=benchmark(b,root,exe,opt.baseline.expanduser().absolute(),opt.compare_replay)
+            check(ok,"REGRESSION_REVIEW_BEFORE_BUILD")
+            files,hashes=package(root,repo,b)
+        except b.Stop as e: raise Stop(str(e)) from None
     say("SIGNED_ARTIFACTS=READY")
     if opt.prerelease:
-        publish(root,files)
+        publish(root,files,hashes)
     say("BACKEND_UNCHANGED=YES LIVE_UPDATER_UNCHANGED=YES INSTALLED_APP_UNCHANGED=YES")
 if __name__=="__main__":
     try: main()
