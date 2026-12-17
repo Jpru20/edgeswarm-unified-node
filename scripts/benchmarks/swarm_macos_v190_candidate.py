@@ -238,8 +238,16 @@ def rust_tests(root,repo):
     # Cargo's executable location differs between versions. Use its build events.
     cmd=["cargo","test","--locked","--manifest-path","src-tauri/Cargo.toml",
          "--no-default-features","--lib","--message-format=json"]
-    env=dict(os.environ,CARGO_TARGET_DIR=str(root/"build"),CARGO_PROFILE_TEST_DEBUG="0")
-    log=run(root,"RUST",cmd,cwd=repo,env=env)
+    # The built-in ranking tests intentionally exercise the offline registry.
+    # The real app may already have a different, valid signed ranking cached.
+    # Scope the app-data override to this Cargo process and its test children.
+    session=Path(tempfile.mkdtemp(dir=root,prefix="rust-suite."))
+    data=session/"node-data"
+    data.mkdir(mode=0o700)
+    env=dict(os.environ,CARGO_TARGET_DIR=str(root/"build"),CARGO_PROFILE_TEST_DEBUG="0",
+             EDGESWARM_DATA_DIR=str(data))
+    say("RUST_DATA=ISOLATED","SUITE="+str(session))
+    log=run(session,"RUST",cmd,cwd=repo,env=env)
     exes=[]
     for line in log.read_text(errors="replace").splitlines():
         if line.startswith("test result:"): say(line)
@@ -249,6 +257,9 @@ def rust_tests(root,repo):
         if d.get("reason")=="compiler-artifact" and d.get("executable") and d.get("profile",{}).get("test") and d["target"]["name"]=="edgeswarm_unified_node_lib":
             exes.append(Path(d["executable"]))
     check(len(exes)==1 and exes[0].is_file(),"NODE_TEST_BINARY")
+    check("test core::execution_model::tests::tier_auto_3b_prefers_lfm3_v171 ... ok"
+          in log.read_text(errors="replace"),"BUILTIN_3B_TEST_UNCONFIRMED")
+    say("BUILTIN_3B_PRIORITY=PASS")
     check(TEST+": test" in get(exes[0],"--list","--ignored"),"NO_REPLAY_TEST")
     return exes[0]
 
@@ -373,23 +384,41 @@ def publish(root,files):
     check(get("git","ls-remote","--tags",REMOTE,"refs/tags/"+TAG).split()[0]==REV,"PUBLISHED_TAG")
     say("VERIFIED_MAC_PRERELEASE="+url)
 
+def checkout(resume):
+    if resume is None:
+        root=Path(tempfile.mkdtemp(dir=HOME,prefix="swarm-v190-macos-json."))
+    else:
+        root=resume.expanduser().absolute()
+        check(root.parent==HOME and root.name.startswith("swarm-v190-macos-json.")
+              and root.is_dir() and not root.is_symlink() and root.stat().st_uid==os.geteuid()
+              and not root.stat().st_mode & 0o022,"UNSAFE_RESUME_DIRECTORY")
+        for path in (root/"source",root/"build"):
+            check(path.is_dir() and not path.is_symlink() and path.stat().st_uid==os.geteuid()
+                  and not path.stat().st_mode & 0o022,"RESUME_TREE_INVALID")
+        check(not (root/"replay").exists(),"REPLAY_ALREADY_STARTED")
+    repo=root/"source"
+    say("WORK="+str(root),"REV="+REV)
+    if resume is None:
+        run(root,"CLONE",["git","clone","--quiet","--depth=1","--single-branch","-b",BRANCH,REMOTE,repo])
+        run(root,"BENCH_FETCH",["git","fetch","--quiet","--no-tags","--depth=1","origin",BASELINE],cwd=repo)
+    check(get("git","rev-parse","HEAD",cwd=repo)==REV,"SOURCE_PIN")
+    check(not get("git","status","--porcelain","--untracked-files=all",cwd=repo),"SOURCE_CHANGED")
+    b=harness(repo)
+    if resume is not None: say("RESUME=VERIFIED_SOURCE_AND_BUILD_DIRECTORY")
+    say("BENCH_SHA256=PASS")
+    return root,repo,b
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--prerelease",action="store_true")
+    parser.add_argument("--resume",type=Path,help="Reuse a clean checkout and Cargo build after a test stop")
     parser.add_argument("baseline",type=Path)
     opt=parser.parse_args()
     check(platform.system()=="Darwin" and platform.machine()=="arm64","APPLE_SILICON_REQUIRED")
     os.umask(0o022)  # Build distributable modes inside a private mkdtemp directory.
     for var in ("GIT_DIR","GIT_WORK_TREE","GIT_INDEX_FILE","CARGO_BUILD_TARGET"):
         check(not os.environ.get(var),"UNSET_"+var)
-    root=Path(tempfile.mkdtemp(dir=HOME,prefix="swarm-v190-macos-json."))
-    repo=root/"source"
-    say("WORK="+str(root),"REV="+REV)
-    run(root,"CLONE",["git","clone","--quiet","--depth=1","--single-branch","-b",BRANCH,REMOTE,repo])
-    check(get("git","rev-parse","HEAD",cwd=repo)==REV,"SOURCE_PIN")
-    run(root,"BENCH_FETCH",["git","fetch","--quiet","--no-tags","--depth=1","origin",BASELINE],cwd=repo)
-    b=harness(repo)
-    say("BENCH_SHA256=PASS")
+    root,repo,b=checkout(opt.resume)
     try:
         exe=rust_tests(root,repo)
         ok=benchmark(b,root,exe,opt.baseline.expanduser().absolute())
