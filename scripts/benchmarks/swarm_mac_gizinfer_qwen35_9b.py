@@ -5,6 +5,7 @@ Usage: python3 -I swarm_mac_gizinfer_qwen35_9b.py [--extended] ~/swarm-gizbench-
        python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-kv PATH_TO_EXTENDED_RUN
        python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-stream PATH_TO_KV_RUN
        python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-top-k PATH_TO_STREAM_RUN
+       python3 -I swarm_mac_gizinfer_qwen35_9b.py --workloads ~/swarm-gizbench-v1.XXXX
 The default 2K smoke test can fetch pinned text assets. The optional 8K run
 and the diagnostic replay use only verified local assets. All inputs are synthetic.
 """
@@ -337,7 +338,9 @@ def trial(port,alias,p,start,work,idx,task=None,capture=False,stream=True,trace=
     check(p.poll() is None and listener(port,p.pid),'LOST_TEST_SERVER')
     answers=queue.Queue()
     def worker():
-        try: answers.put(measure(port,alias,idx,task,capture,stream,trace,top_one))
+        try:
+            if isinstance(task,dict): answers.put(business_request(port,alias,task,trace))
+            else: answers.put(measure(port,alias,idx,task,capture,stream,trace,top_one))
         except Exception as e: answers.put(e)
     t=threading.Thread(target=worker,daemon=True)
     t.start()
@@ -768,7 +771,279 @@ def assets(lab,work,cached_only=False):
     say('TEXT_ASSETS_SHA256=PASS')
     return model
 
-def bench(lab,extended=False,replay=None,paired=False):
+# Local workload evaluation. No provider task submission, routing or external inputs.
+def business_cases():
+    jobs=[]
+    def add(lane,prompt,want):
+        i=1+sum(j['lane']==lane for j in jobs)
+        jobs.append(dict(id=lane+str(i),lane=lane,prompt=prompt,want=want))
+
+    for text,queue_name,priority in [
+        ("My card statement has two settled charges for the same monthly subscription. I can still work. Can you look into it?",'billing','normal'),
+        ("We're live at a conference. Every checkout on our site is failing with 503. All locations are affected.",'technical','urgent'),
+        ("Signing in works, but the left hinge on a desk we received is cracked. Please send a replacement.",'delivery','normal'),
+        ("We changed our email domain. Nobody on our team can sign in to the dashboard. Our customers can still check out.",'access','urgent'),
+        ("The outage last Monday was resolved. Can we get a corrected tax receipt for that week?",'billing','normal')]:
+        add('support','Route this ticket. Choose queue billing (payments or invoices), technical (service errors), '
+            'access (login or permissions), or delivery (physical orders). Use priority urgent only for a current '
+            'team-wide lockout or a current checkout outage. Otherwise use normal. '
+            'Return only a JSON object with string fields queue and priority.\n'+text,
+            dict(queue=queue_name,priority=priority))
+
+    for text,overall,renew in [
+        ("The new dashboard is fast and I love the filters. Count us in for another year.",'positive',True),
+        ("Your staff were kind, but the weekly outages cost us a client. We will not renew.",'mixed',False),
+        ("My account has a renewal date of June 8. Where can I see the number of seats?",'neutral',None),
+        ("I can't stand the new editor. Getting a report out takes twice as long now.",'negative',None),
+        ("The product is excellent. We won't renew because our division is closing.",'positive',False)]:
+        add('feedback','Classify the customer’s evaluation of the product and service, ignoring external business events. '
+            'Use positive, negative, neutral (no evaluation), or mixed (both praise and criticism). '
+            'Separately record whether they explicitly intend to renew as true, false or null if unstated. '
+            'Return JSON only with fields sentiment (string) and renew (boolean or null).\n'+text,
+            dict(sentiment=overall,renew=renew))
+
+    for text,action,seats in [
+        ("I have budget approval for 40 seats. Could we book a demo next Tuesday?",'sales',40),
+        ("Big plans this year! Exploring for 300 users. Finance has not approved any spend yet.",'nurture',300),
+        ("Please stop all marketing emails. Last year we asked about 500 seats and got budget approval.",'suppress',None),
+        ("Our department has the funding. The initial order is for 39 seats, with an option to add 25 later.",'nurture',39),
+        ("The CFO approved the budget. Can we set up a trial for the design team? I'll get back to you on headcount.",'nurture',None)]:
+        add('sales','Update a CRM record from this message. Only count seats in the current request, excluding historical '
+            'and optional seats. Use null if no current count. Set action to suppress for any opt-out, otherwise sales '
+            'for at least 40 seats with approved funding, otherwise nurture. Return just a JSON object '
+            'with action (string) and seats (integer or null).\n'+text,dict(action=action,seats=seats))
+
+    for notes,want in [
+        ("R12: Zoe will send the draft by 2026-03-10. R13: Jo already shipped the samples. "
+         "Zoe: My draft deadline moved to 2026-03-12.",{'R12':['Zoe','2026-03-12']}),
+        ("A7 needs the final price list. Theo volunteered. No date yet. A8 procurement check is due 2026-05-01. "
+         "Sara took it, then handed it to Bo. A9 was cancelled.",{'A7':['Theo',None],'A8':['Bo','2026-05-01']}),
+        ("P4 website launch is done. P6 follow-up was proposed but never approved. P7 DNS change was cancelled.",{}),
+        ("K2: upload the labels by 2026-11-02. Still unassigned. K3: Lia will audit access by 2026-11-03. "
+         "K4: Ian is waiting for samples, no deadline, still open.",{'K2':[None,'2026-11-02'],'K3':['Lia','2026-11-03'],'K4':['Ian',None]}),
+        ("H1: Omar to deliver by 2026-08-26. H2: Ana to send the deck by 2026-08-21. "
+         "Update: H1 delivered and closed. H2 remains with Ana but the deadline was removed.",{'H2':['Ana',None]})]:
+        add('meeting','Turn the meeting notes into a register of committed actions that are still open. '
+            'Apply later corrections. Exclude completed, cancelled and merely proposed work. '
+            'Return only one JSON object. Each key is the exact action ID, each value is a two-element array '
+            '[owner name, due date in YYYY-MM-DD]. Use JSON null for each missing value. Use {} if none.\n'+notes,want)
+
+    for index,n in enumerate((16,28,44,80,150)):
+        rng=random.Random(9207+index)
+        ids=rng.sample(range(1000,9999),n)
+        rows=[]
+        due=[]
+        for i,k in enumerate(ids):
+            day=rng.randrange(9,18)
+            payment=rng.choice(['paid','unpaid'])
+            state=rng.choice(['ready','sent','held'])
+            if index==1 and payment=='paid' and day<=12: state='held'
+            if index!=1 and i in (0,n//2,n-1): day,payment,state=12,'paid','ready'
+            key='D'+str(k)
+            rows.append('%s | 2026-06-%02d | %s | %s'%(key,day,payment,state))
+            if day<=12 and payment=='paid' and state=='ready': due.append(key)
+        add('dispatch','Prepare the dispatch queue at close of business on 2026-06-12. Include only paid orders '
+            'that are ready and due on or before that date. Exclude held, unpaid and already sent orders. '
+            'Return just a JSON array of order ID strings, each once, in any order. Return [] if none.\n'
+            'Order ID | Due | Payment | Status\n'+'\n'.join(rows),due)
+
+    for note,keep in [
+        ("Sam, the parcel for order XR-82 was delayed. Carrier now estimates 14 May. Do not promise delivery that day.",
+         ['XR-82','14 May']),
+        ("Nora, your refund request for $83.20 is under review. Approval has not been granted. We will update you on Friday.",
+         ['$83.20','Friday']),
+        ("Please tell Eli the meeting has moved from 09:00 to 11:30 CET on 22 April. Ask if the replacement time works.",
+         ['09:00','11:30 CET','22 April']),
+        ("Tell Ana that the pilot covers 18 seats. No annual contract has been signed. Ask whether to schedule onboarding.",
+         ['18 seats']),
+        ("Kai, we restored online checkout. Some receipts are still delayed. Our next update will be at 17:00 UTC.",
+         ['17:00 UTC'])]:
+        add('rewrite','Write a warm, professional customer email from these notes, in at most 60 words. '
+            'Give the email body only. Preserve all facts and qualifications. Do not invent commitments. '
+            'Keep these strings exactly as written: '+', '.join(keep)+'.\n'+note,keep)
+    return jobs
+
+def business_request(port,alias,job,trace):
+    # Same non-streaming baseline as the Mac replay, with room for a real list or email.
+    body=dict(model=alias,messages=[
+        dict(role='system',content='Answer the user directly and follow their requested format and length.'),
+        dict(role='user',content=job['prompt'])],temperature=0,max_tokens=512,stream=False,
+        reasoning_effort='off',chat_template_kwargs={'enable_thinking':False})
+    conn=http.client.HTTPConnection(HOST,port,timeout=210)
+    start=CLOCK()
+    try:
+        conn.request('POST','/v1/chat/completions',json.dumps(body),{'Content-Type':'application/json'})
+        r=conn.getresponse()
+        raw=r.read(1048577)
+        elapsed=round((CLOCK()-start)*1000,1)
+        check(len(raw)<=1048576,'WORKLOAD_RESPONSE_TOO_LARGE')
+        trace.write_bytes(raw)
+        check(r.status==200,'WORKLOAD_HTTP_'+str(r.status))
+    finally: conn.close()
+    try:
+        obj=json.loads(raw)
+        choice=obj['choices'][0]
+        msg=choice['message']
+        text=msg.get('content') or ''
+        check(isinstance(text,str) and len(obj['choices'])==1,'WORKLOAD_API_CONTRACT')
+        usage=obj.get('usage') or {}
+        return dict(text=text,finish=choice.get('finish_reason'),total_ms=elapsed,
+                    reasoning=bool(msg.get('reasoning') or msg.get('reasoning_content') or '<think>' in text),
+                    output_tokens=usage.get('completion_tokens'),prompt_tokens=usage.get('prompt_tokens'),
+                    response_sha256=hashlib.sha256(raw).hexdigest())
+    except (ValueError,TypeError,AttributeError,KeyError,IndexError):
+        raise Stop('WORKLOAD_API_CONTRACT') from None
+
+def score_job(job,row):
+    lane,want=job['lane'],job['want']
+    text=row['text'].strip()
+    out=dict(issues=[],missing=[],extra=[],wrong=[],duplicates=[],value=None)
+    issues=out['issues']
+    if row['finish']!='stop': issues.append('finish')
+    if row['reasoning']: issues.append('thinking')
+    if lane=='rewrite':
+        out['missing']=[k for k in want if k not in text]
+        if out['missing']: issues.append('missing_text')
+        if not 0<len(text.split())<=60: issues.append('length')
+        numbers=lambda s:set(re.findall(r'\d+(?:[.:]\d+)*',s))
+        if numbers(text)-numbers(job['prompt'].splitlines()[-1]): issues.append('new_numbers')
+        out.update(needs_review=True,screen_ok=not issues)
+        return out
+
+    def unique(pairs):
+        if len(dict(pairs))!=len(pairs): raise ValueError('duplicate key')
+        return dict(pairs)
+    def reject(s): raise ValueError(s)
+    try:
+        value=json.loads(text,object_pairs_hook=unique,parse_constant=reject)
+        if type(value)!=type(want): raise ValueError('shape')
+        if lane=='dispatch':
+            if not all(isinstance(x,str) for x in value): raise ValueError('order type')
+            out['duplicates']=sorted({k for k in value if value.count(k)>1})
+            value=sorted(value)
+        elif lane=='meeting':
+            for pair in value.values():
+                if not isinstance(pair,list) or len(pair)!=2 or not all(
+                        x is None or isinstance(x,str) for x in pair): raise ValueError('action type')
+        else:
+            for k,v in value.items():
+                if k=='renew': ok=v is None or type(v) is bool
+                elif k=='seats': ok=v is None or type(v) is int
+                else: ok=isinstance(v,str)
+                if not ok: raise ValueError('field type')
+    except (ValueError,TypeError,RecursionError):
+        issues.append('format')
+        out.update(ok=False,readable=False)
+        return out
+    out['missing']=sorted(set(want)-set(value))
+    out['extra']=sorted(set(value)-set(want))
+    if isinstance(want,dict):
+        out['wrong']=sorted(k for k in set(want)&set(value) if value[k]!=want[k])
+    for key in ('missing','extra','wrong','duplicates'):
+        if out[key]: issues.append(key)
+    out.update(value=value,ok=not issues,readable=True)
+    return out
+
+def business_summary(jobs,rows):
+    summary={}
+    for lane in dict.fromkeys(j['lane'] for j in jobs):
+        group=[r for r in rows if r['lane']==lane]
+        grades=[r['grade'] for r in group]
+        times=sorted(r['total_ms'] for r in group)
+        stats=dict(requests=len(group),median_ms=statistics.median(times),p95_ms=times[(95*len(times)-1)//100])
+        summary[lane]=stats
+        label='MEDIAN_MS=%g P95_MS=%g'%(stats['median_ms'],stats['p95_ms'])
+        if lane=='rewrite':
+            stats['screen_ok']=sum(g['screen_ok'] for g in grades)
+            say('REWRITE','BASIC_CHECKS=%d/%d'%(stats['screen_ok'],len(group)),
+                'HUMAN_REVIEW_NEEDED='+str(len(group)),label)
+            continue
+        by_id={}
+        for r in group: by_id.setdefault(r['id'],[]).append(r['grade'])
+        stats.update(correct=sum(g['ok'] for g in grades),
+                     both_correct=sum(all(g['ok'] for g in gs) for gs in by_id.values()),
+                     changed=sum(all(g['readable'] for g in gs) and gs[0]['value']!=gs[1]['value']
+                                 for gs in by_id.values()),
+                     unreadable=sum(not g['readable'] for g in grades),
+                     bad_finish=sum('finish' in g['issues'] or 'thinking' in g['issues'] for g in grades))
+        for field in ('missing','extra','wrong','duplicates'):
+            stats[field]=sum(len(g[field]) for g in grades)
+        say(lane.upper(),'CORRECT=%d/%d'%(stats['correct'],len(grades)),
+            'BOTH_RUNS_CORRECT=%d/%d'%(stats['both_correct'],len(by_id)),
+            'CHANGED='+str(stats['changed']),'FORMAT_ERRORS='+str(stats['unreadable']),
+            'STOP_OR_THINK_ERRORS='+str(stats['bad_finish']),'MISSING='+str(stats['missing']),
+            'EXTRA='+str(stats['extra']),'WRONG='+str(stats['wrong']),'DUPLICATED='+str(stats['duplicates']),label)
+        if lane in ('dispatch','meeting'):
+            expected={j['id']:j['want'] for j in jobs if j['lane']==lane}
+            total=sum(len(expected[r['id']]) for r in group)
+            right=sum(len(expected[r['id']])-len(r['grade']['missing'])-len(r['grade']['wrong'])
+                      for r in group if r['grade']['readable'])
+            stats.update(correct_records=right,expected_records=total)
+            say(lane.upper()+'_CORRECT_RECORDS=%d/%d'%(right,total))
+    return summary
+
+def business_run(work,env,giz,model):
+    jobs=business_cases()
+    check(len(jobs)==len({j['id'] for j in jobs})==30,'WORKLOAD_FIXTURES')
+    traces=work/'responses'
+    traces.mkdir()
+    report=dict(suite='swarm-local-workloads-v1',model=MODEL,revision=REVISION,version=VERSION,
+                context=LONG_CONTEXT,kv=KV,slots=1,temperature=0,max_tokens=512,
+                cases=jobs,results=[],complete=False,production_certified=False)
+    def save():
+        tmp=work/'metrics.tmp'
+        tmp.write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
+        tmp.replace(work/'metrics.json')
+    save()
+    say('WORKLOADS=6 DISTINCT_CASES=30 PASSES=2 REQUESTS=60 SYNTHETIC=YES')
+    with server(work,env,giz,model,LONG_CONTEXT,KV) as (port,alias,p,start):
+        args=(port,alias,p,start,work)
+        warm=trial(*args,0,stream=False)
+        check(warm['correct'],'GIZ_WARMUP_ANSWER')
+        check(metal_status(work,alias,port)=='METAL_READY','METAL_EXECUTION_UNCONFIRMED')
+        check(check_context(work,alias,port,LONG_CONTEXT)==LONG_CONTEXT,'WORKLOAD_CONTEXT_CHANGED')
+        check(re.search(r'\bkv\s*=\s*(4|q4)\b',ready_line(work,alias,port),re.I),'SERVER_KV_UNCONFIRMED')
+        say('GIZ_WARMUP_83=PASS METAL=METAL_READY')
+        for repeat in (1,2):
+            order=list(jobs)
+            random.Random(1900+repeat).shuffle(order)
+            for i,job in enumerate(order,1):
+                name='%d-%s.json'%(repeat,job['id'])
+                row=trial(*args,i,task=job,stream=False,trace=traces/name)
+                row.update(id=job['id'],lane=job['lane'],repeat=repeat,response_file=name)
+                row['grade']=score_job(job,row)
+                report['results'].append(row)
+                save()
+                if row['grade']['issues']:
+                    say('CHECK='+job['id'],'PASS_NO='+str(repeat),'ISSUES='+','.join(row['grade']['issues']))
+                if i%5==0: say('PASS_NO='+str(repeat),'DONE=%d/%d'%(i,len(order)))
+        vm_sample(p.pid,'END',start,work)
+        check(metal_status(work,alias,port)=='METAL_READY','METAL_EXECUTION_UNCONFIRMED')
+    samples=[json.loads(line) for line in (work/'memory.jsonl').read_text().splitlines()]
+    swap=list(dict.fromkeys(r['swap_used'] for r in samples))
+    report['swap_readings']=swap
+    rows=report['results']
+    report['summary']=business_summary(jobs,rows)
+    notes=['Swarm local workload review','',
+           'For each draft check the facts, uncertainty, commitments, requested action and tone.',
+           'A basic check cannot establish whether a draft is safe to send.','']
+    for job in jobs:
+        found=sorted((r for r in rows if r['id']==job['id']),key=lambda r:r['repeat'])
+        if job['lane']!='rewrite' and all(r['grade']['ok'] for r in found): continue
+        if job['id'] in ('rewrite2','rewrite5'):
+            say('EXAMPLE='+job['id'],'NOTES='+json.dumps(job['prompt'].splitlines()[-1]))
+            say('DRAFT='+json.dumps(found[0]['text'][:500]))
+        notes.extend([job['id'],job['prompt']])
+        if job['lane']!='rewrite': notes.append('Expected '+json.dumps(job['want']))
+        for r in found:
+            notes.extend(['Run %d, flags %s'%(r['repeat'],r['grade']['issues']),r['text'],''])
+    (work/'review.txt').write_text('\n'.join(notes)+'\n')
+    report['complete']=True
+    save()
+    say('REVIEW='+str(work/'review.txt'))
+    say('SWAP_READINGS='+','.join(swap[:8]),'WORKLOAD_SUITE_COMPLETE=YES PRODUCTION_CERTIFIED=NO')
+
+def bench(lab,extended=False,replay=None,paired=False,workloads=False):
     root=lab/'.giz'
     giz=root/'bin/giz'
     check(giz.is_file() and os.access(giz,os.X_OK) and root.resolve() in giz.resolve().parents
@@ -789,11 +1064,15 @@ def bench(lab,extended=False,replay=None,paired=False):
         check(re.search(r'Apple\s+M4|\bmetal\b',devices,re.I) and not re.search(
             r'no (?:compatible |available )?(?:metal )?(?:gpu|devices)|metal (?:is )?(?:unavailable|disabled)',
             devices,re.I),'METAL_UNAVAILABLE')
-        long_run=extended or replay is not None
+        long_run=extended or replay is not None or workloads
         say('GIZ_VERSION='+VERSION,'CTX='+str(LONG_CONTEXT if long_run else 2048),
             'SLOTS=1 DRAFTS=0 KV='+('4,16' if replay is not None and not paired else str(KV)),
             'ROWS='+str(ROWS))
         model=assets(lab,work,cached_only=long_run)
+        if workloads:
+            headroom(WEIGHT_BYTES)
+            business_run(work,env,giz,model)
+            return
         if paired:
             headroom(WEIGHT_BYTES)
             extended_run(work,env,giz,model,KV,replay,paired=paired)
@@ -821,6 +1100,7 @@ def main():
     os.umask(0o077)
     parser=argparse.ArgumentParser(description=__doc__)
     modes=parser.add_mutually_exclusive_group()
+    modes.add_argument('--workloads',action='store_true',help='Run 30 local business cases twice on the cached model')
     modes.add_argument('--extended',action='store_true',help='Use cached assets and run 8K tests')
     modes.add_argument('--compare-kv',type=Path,metavar='PREVIOUS_RUN',
                        help='Replay the saved order and prompt sizes at KV4 and KV16')
@@ -847,7 +1127,9 @@ def main():
     with (lab/'.qwen35-9b.lock').open('a') as lock:
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: raise Stop('BENCH_ALREADY_RUNNING')
-        if opts.compare_top_k is not None:
+        if opts.workloads:
+            bench(lab,workloads=True)
+        elif opts.compare_top_k is not None:
             bench(lab,replay=audit_responses(prior),paired='top_k')
         elif opts.compare_stream is not None:
             bench(lab,replay=audit_kv(prior),paired='stream')
