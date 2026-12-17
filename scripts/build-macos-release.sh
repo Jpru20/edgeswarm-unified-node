@@ -17,6 +17,18 @@ set -a
 . "$CONFIG"
 set +a
 
+# Interactive release jobs sign only after the helpers and runtime are sealed.
+# The Tauri CLI reads the password directly from the controlling terminal.
+INTERACTIVE_SIGNING="${SWARM_MAC_INTERACTIVE_SIGNING:-0}"
+if [ "$INTERACTIVE_SIGNING" = 1 ]; then
+  unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PATH TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+  UPDATER_KEY_PATH="$HOME/.tauri/edgeswarm-updater-v2.key"
+  if [ ! -s "$UPDATER_KEY_PATH" ] || [ ! -r "$UPDATER_KEY_PATH" ]; then
+    echo "ERROR=macos_updater_key_missing" >&2
+    exit 1
+  fi
+fi
+
 URL="${EDGESWARM_DEFAULT_SUPABASE_URL:-}"
 KEY="${EDGESWARM_DEFAULT_SUPABASE_ANON_KEY:-}"
 
@@ -75,7 +87,11 @@ echo "MACOS_BACKGROUND_HELPERS_BUILT=PASS"
 # Generate macOS icon.icns and the shared native icon sizes from the source mark
 # after the clean-source gate, before the existing signed app packaging step.
 npm run tauri icon -- src/assets/swarm-logo.png
-npm run tauri build -- --bundles app
+if [ "$INTERACTIVE_SIGNING" = 1 ]; then
+  npm run tauri build -- --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
+else
+  npm run tauri build -- --bundles app
+fi
 
 APP="$TARGET/release/bundle/macos/Swarm.app"
 APP_EXE="$APP/Contents/MacOS/edgeswarm-unified-node"
@@ -212,9 +228,8 @@ if [ -f "$RAW_EXE" ]; then
 fi
 
 # FINAL_MACOS_UPDATER_REPACK_V1
-# Tauri creates the updater archive during the initial app build.
-# Swarm injects and signs the managed llama runtime afterward, so the
-# updater must be rebuilt from the final sealed app before publication.
+# Always create the updater from the final sealed app. An archive produced
+# during initial bundling would be missing the signed helpers and runtime.
 
 UPDATER_ARCHIVE="$TARGET/release/bundle/macos/Swarm.app.tar.gz"
 UPDATER_SIGNATURE="${UPDATER_ARCHIVE}.sig"
@@ -228,8 +243,21 @@ tar -czf "$UPDATER_ARCHIVE" \
   -C "$(dirname "$APP")" \
   "$(basename "$APP")"
 
-npm run tauri signer sign -- \
-  "$UPDATER_ARCHIVE"
+if [ "$INTERACTIVE_SIGNING" = 1 ]; then
+  for attempt in 1 2; do
+    printf '\nSwarm updater signing on this Mac. Enter the existing updater key password (hidden).\n' >/dev/tty
+    if "$ROOT/node_modules/.bin/tauri" signer sign --private-key-path "$UPDATER_KEY_PATH" "$UPDATER_ARCHIVE"; then
+      break
+    fi
+    if [ "$attempt" = 2 ]; then
+      echo "ERROR=macos_updater_signature_failed" >&2
+      exit 1
+    fi
+    printf 'Tauri could not sign the archive. One attempt remains.\n' >/dev/tty
+  done
+else
+  npm run tauri signer sign -- "$UPDATER_ARCHIVE"
+fi
 
 test -s "$UPDATER_ARCHIVE"
 test -s "$UPDATER_SIGNATURE"

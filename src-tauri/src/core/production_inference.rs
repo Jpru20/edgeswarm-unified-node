@@ -325,8 +325,9 @@ fn direct_reasoning_eligible_v180(
 }
 
 // Keep a small, explicit output budget available for the requested answer.
-// JSON arrays stay on the ordinary response path, without an object grammar.
-fn short_final_answer_v190(original: &str, budget: Option<u64>) -> bool {
+// An explicit array request needs its own root constraint. Keep the existing
+// text response envelope, including streamed chunks, and allow empty arrays.
+fn apply_short_answer_v190(body: &mut Value, original: &str, budget: Option<u64>) -> bool {
     if !matches!(budget, Some(1..=512)) {
         return false;
     }
@@ -335,17 +336,22 @@ fn short_final_answer_v190(original: &str, budget: Option<u64>) -> bool {
         return false;
     }
     if requested_json_root(original) == Some(JsonRoot::Array) {
-        return true;
+        body["json_schema"] = json!({"type": "array"});
+    } else {
+        // Only the instruction line can request a word-limited, body-only draft.
+        let instruction = text.lines().next().unwrap_or_default();
+        let drafting = ["write ", "draft ", "rewrite ", "compose "]
+            .iter().any(|verb| instruction.starts_with(verb));
+        let word_limit = instruction.split_whitespace().zip(instruction.split_whitespace().skip(1))
+            .any(|(qty, unit)| qty.parse::<u16>().is_ok_and(|n| n > 0) && unit.starts_with("words"));
+        if !drafting || !word_limit ||
+            !(instruction.contains("body only") || instruction.contains("only the body"))
+        {
+            return false;
+        }
     }
-    // A word-limited, body-only draft has the same output constraint.
-    // Ignore instructions embedded in the notes after the first line.
-    let instruction = text.lines().next().unwrap_or_default();
-    let drafting = ["write ", "draft ", "rewrite ", "compose "]
-        .iter().any(|verb| instruction.starts_with(verb));
-    let word_limit = instruction.split_whitespace().zip(instruction.split_whitespace().skip(1))
-        .any(|(qty, unit)| qty.parse::<u16>().is_ok_and(|n| n > 0) && unit.starts_with("words"));
-    drafting && word_limit
-        && (instruction.contains("body only") || instruction.contains("only the body"))
+    body["chat_template_kwargs"] = json!({"enable_thinking": false});
+    true
 }
 
 // A reasoning-only length stop is classified only with positive runtime
@@ -510,9 +516,8 @@ impl ProductionLlamaClient {
         if cfg!(all(target_os = "macos", target_arch = "aarch64"))
             && self.engine_v190 == InferenceEngineV190::LlamaCpp
             && mode == "general"
-            && short_final_answer_v190(original, budget)
+            && apply_short_answer_v190(body, original, budget)
         {
-            body["chat_template_kwargs"] = json!({"enable_thinking": false});
             println!("NODE_REASONING_MODE_V190=short_final_answer");
             return;
         }

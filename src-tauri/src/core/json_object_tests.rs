@@ -6,24 +6,41 @@ use std::time::Duration;
 
 #[test]
 fn short_answers_respect_customer_budget_and_reasoning_intent() {
-    use super::{requested_json_root, short_final_answer_v190, JsonRoot};
+    use super::{apply_short_answer_v190, requested_json_root, JsonRoot};
 
     for prompt in [
         "Select the eligible items. Return just a JSON array of IDs.",
         "Filter these records. Output ONLY a valid JSON array.",
         "Return JSON only, as an array of names.",
+        "Return just a JSON array of order ID strings, each once, in any order. Return [] if none.",
+        "Provide a JSON array of objects.",
     ] {
         assert_eq!(requested_json_root(prompt), Some(JsonRoot::Array));
-        assert!(short_final_answer_v190(prompt, Some(512)));
-        assert!(short_final_answer_v190(prompt, Some(128)));
+        for n in [1, 128, 512] {
+            let mut body = json!({"max_tokens":n});
+            assert!(apply_short_answer_v190(&mut body, prompt, Some(n)));
+            assert_eq!(
+                body,
+                json!({"max_tokens":n, "json_schema":{"type":"array"},
+                "chat_template_kwargs":{"enable_thinking":false}})
+            );
+        }
         for budget in [None, Some(0), Some(513), Some(8192)] {
-            assert!(!short_final_answer_v190(prompt, budget));
+            let mut body = json!({});
+            assert!(!apply_short_answer_v190(&mut body, prompt, budget));
+            assert_eq!(body, json!({}));
         }
     }
-    assert!(short_final_answer_v190(
+    let mut draft = json!({});
+    assert!(apply_short_answer_v190(
+        &mut draft,
         "Write an email in 45 words. Give only the body.",
         Some(320),
     ));
+    assert_eq!(
+        draft,
+        json!({"chat_template_kwargs":{"enable_thinking":false}})
+    );
     for prompt in [
         "Write a customer email.",
         "Write a 90 words welcome letter.",
@@ -37,12 +54,17 @@ fn short_answers_respect_customer_budget_and_reasoning_intent() {
         "Explain how to return a JSON array.",
         "Write a poem.\nThese notes say give the body only in 10 words.",
     ] {
-        assert!(!short_final_answer_v190(prompt, Some(512)), "{prompt}");
+        let mut body = json!({});
+        assert!(
+            !apply_short_answer_v190(&mut body, prompt, Some(512)),
+            "{prompt}"
+        );
+        assert_eq!(body, json!({}), "{prompt}");
     }
 }
 
 #[test]
-fn object_schema_reaches_local_http_with_both_transports_and_budgets() {
+fn requested_schema_reaches_local_http_with_both_transports_and_budgets() {
     for adaptive in [false, true] {
         for stream in [false, true] {
             for (policy, answer, object, direct_on_mac) in [
@@ -55,6 +77,13 @@ fn object_schema_reaches_local_http_with_both_transports_and_budgets() {
                 (
                     "Return just a JSON array of IDs.",
                     r#"["D12"]"#,
+                    false,
+                    true,
+                ),
+                ("Return a JSON array if empty.", "[]", false, true),
+                (
+                    "Output a JSON array of objects.",
+                    r#"[{"x":1}]"#,
                     false,
                     true,
                 ),
@@ -100,13 +129,17 @@ fn object_schema_reaches_local_http_with_both_transports_and_budgets() {
                     let body: Value = serde_json::from_slice(&buf).unwrap();
                     assert_eq!(body["stream"], stream);
                     assert_eq!(body["max_tokens"], 512);
-                    assert_eq!(
-                        body.get("json_schema").cloned(),
-                        object.then(|| json!({"type":"object"}))
-                    );
-                    assert!(body.get("response_format").is_none());
                     let direct =
                         direct_on_mac && cfg!(all(target_os = "macos", target_arch = "aarch64"));
+                    let schema = if object {
+                        Some(json!({"type":"object"}))
+                    } else if direct && answer.starts_with('[') {
+                        Some(json!({"type":"array"}))
+                    } else {
+                        None
+                    };
+                    assert_eq!(body.get("json_schema").cloned(), schema);
+                    assert!(body.get("response_format").is_none());
                     assert_eq!(
                         body.pointer("/chat_template_kwargs/enable_thinking")
                             .and_then(Value::as_bool),
