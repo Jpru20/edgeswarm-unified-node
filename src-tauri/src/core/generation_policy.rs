@@ -40,7 +40,13 @@ fn is_code_generation_prompt_v2(prompt: &str) -> bool {
     wants_code_only && looks_like_code_task
 }
 
-fn is_json_response_prompt_v2(prompt: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsonRoot {
+    Object,
+    Array,
+}
+
+pub(crate) fn requested_json_root(prompt: &str) -> Option<JsonRoot> {
     use regex::Regex;
     use std::sync::LazyLock;
 
@@ -60,11 +66,13 @@ fn is_json_response_prompt_v2(prompt: &str) -> bool {
     });
     let Some(request) = REQUEST.captures(prompt) else {
         // Preserve the explicit key-list contract used by earlier adapters.
-        return prompt.to_lowercase().contains("use keys:");
+        return prompt.to_lowercase().contains("use keys:").then_some(JsonRoot::Object);
     };
     match request.name("shape") {
-        Some(shape) => shape.as_str().eq_ignore_ascii_case("object"),
-        None => request.name("prefix").is_some() || request.name("suffix").is_some(),
+        Some(shape) if shape.as_str().eq_ignore_ascii_case("array") => Some(JsonRoot::Array),
+        Some(shape) if shape.as_str().eq_ignore_ascii_case("object") => Some(JsonRoot::Object),
+        None if request.name("prefix").is_some() || request.name("suffix").is_some() => Some(JsonRoot::Object),
+        _ => None,
     }
 }
 
@@ -81,7 +89,7 @@ pub fn production_generation_settings_v1(
         ("exact_extraction", max_tokens.unwrap_or(QWEN_EXACT_MAX_TOKENS).max(1).min(QWEN_EXACT_MAX_TOKENS), 0.0, 0.1)
     } else if is_code_generation_prompt_v2(prompt) {
         ("code", max_tokens.unwrap_or(u32::MAX).max(1), 0.10, 0.85)
-    } else if is_json_response_prompt_v2(prompt) {
+    } else if requested_json_root(prompt) == Some(JsonRoot::Object) {
         ("json", max_tokens.unwrap_or(u32::MAX).max(1), 0.05, 0.75)
     } else {
         ("general", max_tokens.unwrap_or(u32::MAX).max(1), 0.15, 0.8)
@@ -125,7 +133,7 @@ pub fn production_generation_settings_adaptive_v1(
             0.10,
             0.85,
         )
-    } else if is_json_response_prompt_v2(prompt) {
+    } else if requested_json_root(prompt) == Some(JsonRoot::Object) {
         (
             "json",
             0.05,

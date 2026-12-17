@@ -2,6 +2,7 @@ use crate::core::{
     generation_policy::{
         production_generation_settings_adaptive_v1,
         production_generation_settings_v1,
+        requested_json_root, JsonRoot,
     },
     vision_asset_fetch_v1::PreparedVisionAssetV1,
 };
@@ -285,14 +286,9 @@ fn routine_generation_instruction_v1(request: &str) -> bool {
     })
 }
 
-fn direct_reasoning_eligible_v180(
-    request: &str,
-    grounded: bool,
-) -> bool {
-    let p = request.to_lowercase();
-
+fn requires_reasoning_v180(p: &str) -> bool {
     // Preserve reasoning for complex or explicitly analytical work.
-    if [
+    [
         "code", "programming", "debug", "algorithm",
         "mathematical", "proof", "equation", "research",
         "analyze", "analyse", "compare", "trade-offs",
@@ -305,7 +301,15 @@ fn direct_reasoning_eligible_v180(
         "analysis", "in-depth", "in depth", "justify", "assess",
         "verify", "audit", "constraints", "medication", "treatment",
         "investment", "security", "architecture"
-    ].iter().any(|term| p.contains(term)) {
+    ].iter().any(|term| p.contains(term))
+}
+
+fn direct_reasoning_eligible_v180(
+    request: &str,
+    grounded: bool,
+) -> bool {
+    let p = request.to_lowercase();
+    if requires_reasoning_v180(&p) {
         return false;
     }
 
@@ -318,6 +322,30 @@ fn direct_reasoning_eligible_v180(
     }
 
     routine_generation_instruction_v1(&p)
+}
+
+// Keep a small, explicit output budget available for the requested answer.
+// JSON arrays stay on the ordinary response path, without an object grammar.
+fn short_final_answer_v190(original: &str, budget: Option<u64>) -> bool {
+    if !matches!(budget, Some(1..=512)) {
+        return false;
+    }
+    let text = original.trim().to_lowercase();
+    if requires_reasoning_v180(&text) {
+        return false;
+    }
+    if requested_json_root(original) == Some(JsonRoot::Array) {
+        return true;
+    }
+    // A word-limited, body-only draft has the same output constraint.
+    // Ignore instructions embedded in the notes after the first line.
+    let instruction = text.lines().next().unwrap_or_default();
+    let drafting = ["write ", "draft ", "rewrite ", "compose "]
+        .iter().any(|verb| instruction.starts_with(verb));
+    let word_limit = instruction.split_whitespace().zip(instruction.split_whitespace().skip(1))
+        .any(|(qty, unit)| qty.parse::<u16>().is_ok_and(|n| n > 0) && unit.starts_with("words"));
+    drafting && word_limit
+        && (instruction.contains("body only") || instruction.contains("only the body"))
 }
 
 // A reasoning-only length stop is classified only with positive runtime
@@ -469,6 +497,42 @@ fn require_controlled_live_context_v1(
 }
 
 impl ProductionLlamaClient {
+    // Both response transports must budget the same way. Only the original
+    // request can opt into a direct response, never appended retrieval data.
+    fn apply_customer_reasoning(
+        &self,
+        body: &mut Value,
+        original: &str,
+        prompt: &str,
+        mode: &str,
+        budget: Option<u64>,
+    ) {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && self.engine_v190 == InferenceEngineV190::LlamaCpp
+            && mode == "general"
+            && short_final_answer_v190(original, budget)
+        {
+            body["chat_template_kwargs"] = json!({"enable_thinking": false});
+            println!("NODE_REASONING_MODE_V190=short_final_answer");
+            return;
+        }
+
+        let grounded = prompt.strip_prefix(original.trim())
+            .is_some_and(|s| s.trim_start().starts_with("[EDGESWARM_RETRIEVAL_CONTEXT_V1]"));
+        let direct = direct_reasoning_eligible_v180(original, grounded);
+        if self.engine_v190 == InferenceEngineV190::GizInfer {
+            let direct = direct && std::env::var("SWARM_ADAPTIVE_REASONING_V1")
+                .ok().as_deref().map_or(true, |v| v == "1");
+            apply_gizinfer_reasoning_v190(body, direct);
+            println!("GIZINFER_REASONING_MODE={}", if direct { "off" } else { "high" });
+        } else if direct && self.adaptive_reasoning_supported_v180() {
+            apply_direct_reasoning_v180(body);
+            println!("NODE_REASONING_MODE_V180=direct");
+        } else {
+            println!("NODE_REASONING_MODE_V180=model_default");
+        }
+    }
+
     pub fn new(base_url: impl Into<String>) -> Result<Self, String> {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(20))
@@ -756,27 +820,11 @@ impl ProductionLlamaClient {
         }
 
         if funding_v176.is_none() {
-
-        if let Some(original) = policy_prompt {
-            let grounded = prompt
-                .strip_prefix(original.trim())
-                .map(|s|s.trim_start().starts_with(
-                    "[EDGESWARM_RETRIEVAL_CONTEXT_V1]"))
-                .unwrap_or(false);
-
-            let direct=direct_reasoning_eligible_v180(original,grounded);
-            if self.engine_v190==InferenceEngineV190::GizInfer{
-                let direct=direct&&std::env::var("SWARM_ADAPTIVE_REASONING_V1")
-                    .ok().as_deref().map_or(true,|v|v=="1");
-                apply_gizinfer_reasoning_v190(&mut body,direct);
-                println!("GIZINFER_REASONING_MODE={}",if direct{"off"}else{"high"});
-            }else if direct&&self.adaptive_reasoning_supported_v180(){
-                apply_direct_reasoning_v180(&mut body);
-                println!("NODE_REASONING_MODE_V180=direct");
-            } else {
-                println!("NODE_REASONING_MODE_V180=model_default");
+            if let Some(original) = policy_prompt {
+                self.apply_customer_reasoning(
+                    &mut body, original, prompt, &generation.mode, max_output_tokens,
+                );
             }
-        }
         }
 
         if giz_planner_v190 {
@@ -1267,22 +1315,11 @@ impl ProductionLlamaClient {
         });
 
         if !planner_json && vision_assets.is_none() {
-
-        if let Some(original) = policy_prompt {
-            let grounded = prompt
-                .strip_prefix(original.trim())
-                .map(|s|s.trim_start().starts_with(
-                    "[EDGESWARM_RETRIEVAL_CONTEXT_V1]"))
-                .unwrap_or(false);
-
-            if direct_reasoning_eligible_v180(original,grounded)
-                && self.adaptive_reasoning_supported_v180() {
-                apply_direct_reasoning_v180(&mut body);
-                println!("NODE_REASONING_MODE_V180=direct");
-            } else {
-                println!("NODE_REASONING_MODE_V180=model_default");
+            if let Some(original) = policy_prompt {
+                self.apply_customer_reasoning(
+                    &mut body, original, prompt, &generation.mode, max_output_tokens,
+                );
             }
-        }
         }
 
         // JSON_CONSTRAINED_GENERATION_V1

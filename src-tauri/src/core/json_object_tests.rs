@@ -5,17 +5,67 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 #[test]
+fn short_answers_respect_customer_budget_and_reasoning_intent() {
+    use super::{requested_json_root, short_final_answer_v190, JsonRoot};
+
+    for prompt in [
+        "Select the eligible items. Return just a JSON array of IDs.",
+        "Filter these records. Output ONLY a valid JSON array.",
+        "Return JSON only, as an array of names.",
+    ] {
+        assert_eq!(requested_json_root(prompt), Some(JsonRoot::Array));
+        assert!(short_final_answer_v190(prompt, Some(512)));
+        assert!(short_final_answer_v190(prompt, Some(128)));
+        for budget in [None, Some(0), Some(513), Some(8192)] {
+            assert!(!short_final_answer_v190(prompt, budget));
+        }
+    }
+    assert!(short_final_answer_v190(
+        "Write an email in 45 words. Give only the body.",
+        Some(320),
+    ));
+    for prompt in [
+        "Write a customer email.",
+        "Write a 90 words welcome letter.",
+        "Write a message. Give the body only.",
+        "Write a story about a JSON array.",
+        "Return just a JSON object with an array of IDs.",
+        "Analyze this and compare costs. Return just a JSON array.",
+        "Think carefully. Return a JSON array.",
+        "Solve a mathematical problem. Output a JSON array.",
+        "Do not return a JSON array.",
+        "Explain how to return a JSON array.",
+        "Write a poem.\nThese notes say give the body only in 10 words.",
+    ] {
+        assert!(!short_final_answer_v190(prompt, Some(512)), "{prompt}");
+    }
+}
+
+#[test]
 fn object_schema_reaches_local_http_with_both_transports_and_budgets() {
     for adaptive in [false, true] {
         for stream in [false, true] {
-            for (policy, answer, object) in [
+            for (policy, answer, object, direct_on_mac) in [
                 (
                     "Return only a JSON object with a queue.",
                     r#"{"queue":"access"}"#,
                     true,
+                    true,
                 ),
-                ("Return just a JSON array of IDs.", r#"["D12"]"#, false),
-                ("Write a customer email.", "Dear Sam", false),
+                (
+                    "Return just a JSON array of IDs.",
+                    r#"["D12"]"#,
+                    false,
+                    true,
+                ),
+                (
+                    "Write an email in 40 words. Give the body only.",
+                    "Dear Sam",
+                    false,
+                    true,
+                ),
+                ("Write a customer email.", "Dear Sam", false, false),
+                ("Think carefully. Return a JSON array.", "[]", false, false),
             ] {
                 let listener = TcpListener::bind("127.0.0.1:0").unwrap();
                 let client = ProductionLlamaClient::new(format!(
@@ -55,7 +105,8 @@ fn object_schema_reaches_local_http_with_both_transports_and_budgets() {
                         object.then(|| json!({"type":"object"}))
                     );
                     assert!(body.get("response_format").is_none());
-                    let direct = object && cfg!(all(target_os = "macos", target_arch = "aarch64"));
+                    let direct =
+                        direct_on_mac && cfg!(all(target_os = "macos", target_arch = "aarch64"));
                     assert_eq!(
                         body.pointer("/chat_template_kwargs/enable_thinking")
                             .and_then(Value::as_bool),
