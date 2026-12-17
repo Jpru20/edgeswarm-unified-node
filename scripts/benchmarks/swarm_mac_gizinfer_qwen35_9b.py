@@ -2,8 +2,9 @@
 """Isolated text-only Qwen3.5 9B Q4 trial on an M4 Mac mini using a v1 lab.
 
 Usage: python3 -I swarm_mac_gizinfer_qwen35_9b.py [--extended] ~/swarm-gizbench-v1.XXXX
+       python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-kv PATH_TO_EXTENDED_RUN
 The default 2K smoke test can fetch pinned text assets. The optional 8K run
-uses only verified local assets. Inference is local and synthetic.
+and the diagnostic replay use only verified local assets. All inputs are synthetic.
 """
 import argparse, fcntl, queue, random, threading
 import contextlib, hashlib, http.client, json, os, platform, re, secrets, shutil
@@ -175,13 +176,16 @@ def metal_status(work,alias,port):
     if re.search('Apple M4.*metal',data,re.I): return 'DETECTED_ONLY'
     return 'UNCONFIRMED'
 
-def check_context(work,alias,port,context):
-    # Confirm the limit actually allocated to this chat instead of assuming
-    # that the server honored the requested command-line setting.
+def ready_line(work,alias,port):
     prefix=re.escape('%s [metal]: ready at http://%s:%d/v1'%(alias,HOST,port))
     line=re.search(r'(?im)^[ \t]*'+prefix+r'(?=\s|$)[^\n]*',server_log(work))
     check(line,'METAL_READY_LINE_MISSING')
-    sizes=re.findall(r'([\d,]+) positions\b',line[0],re.I)
+    return line[0]
+
+def check_context(work,alias,port,context):
+    # Confirm the limit actually allocated to this chat instead of assuming
+    # that the server honored the requested command-line setting.
+    sizes=re.findall(r'([\d,]+) positions\b',ready_line(work,alias,port),re.I)
     check(sizes,'SERVER_CONTEXT_UNKNOWN')
     actual=min(int(x.replace(',','')) for x in sizes)
     say('SERVER_CONTEXT='+str(actual))
@@ -189,11 +193,11 @@ def check_context(work,alias,port,context):
     return actual
 
 @contextlib.contextmanager
-def server(work,env,giz,model,context=2048):
+def server(work,env,giz,model,context=2048,kv=KV):
     port = free_port()
     alias = 'bench'+secrets.token_hex(5)
     args = [giz,'serve',alias+'='+str(model),'--context',str(context),'--slots','1',
-            '--drafts','0','--kv',str(KV),'--no-vision','--prefix','off','--rows',str(ROWS),
+            '--drafts','0','--kv',str(kv),'--no-vision','--prefix','off','--rows',str(ROWS),
             '--host',HOST,'--port',str(port)]
     pressure(); idle()
     say('START=giz','PORT='+str(port))
@@ -235,7 +239,7 @@ def case(idx):
             'Output the 20 names only, one per line. No numbering or commentary.\n'%idx+
             '\n'.join(lines)),labels
 
-def measure(port,alias,idx,task=None):
+def measure(port,alias,idx,task=None,capture=False):
     prompt,expected = task if task else case(idx)
     body = dict(model=alias,messages=[{'role':'user','content':prompt}],temperature=0,
                 reasoning_effort='off',chat_template_kwargs={'enable_thinking':False},
@@ -279,23 +283,29 @@ def measure(port,alias,idx,task=None):
     n = usage.get('completion_tokens')
     count = n if type(n) is int and 0<n<=128 else None
     speed = (count-1)/(last-first) if count and count>1 and last>first else None
-    return dict(case=idx, correct=words==expected and finish=='stop',
+    result=dict(case=idx, correct=words==expected and finish=='stop',
                 exact_lines=answer.splitlines()==expected and finish=='stop', ttft_ms=round((first-start)*1000,1),
                 total_ms=round(elapsed*1000,1), prompt_tokens=usage.get('prompt_tokens'),
                 output_tokens=count, decode_tps=round(speed,2) if speed else None,
                 end='stop' if finish=='stop' else 'other',words=len(words),
                 first_difference=next((k+1 for k in range(max(len(words),len(expected)))
                     if words[k:k+1]!=expected[k:k+1]),None))
+    if capture:
+        # Preserve the unmodified synthetic response, including line endings.
+        result.update(content_chunks=parts,finish_reason=finish,expected=expected,
+                      prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+                      missing_last=words==expected[:-1],stream_done=done)
+    return result
 
 
-def trial(port,alias,p,start,work,idx,task=None):
+def trial(port,alias,p,start,work,idx,task=None,capture=False):
     # The main thread retains process ownership and checks the provider during a stream.
     phase='WARMUP' if idx==0 else 'CASE'+str(idx)
     vm_sample(p.pid,phase,start,work)
     check(p.poll() is None and listener(port,p.pid),'LOST_TEST_SERVER')
     answers=queue.Queue()
     def worker():
-        try: answers.put(measure(port,alias,idx,task))
+        try: answers.put(measure(port,alias,idx,task,capture))
         except Exception as e: answers.put(e)
     t=threading.Thread(target=worker,daemon=True)
     t.start()
@@ -357,28 +367,40 @@ def shipment_case(n):
               %tuple(ids[i] for i in targets))
     return 'Shipping manifest:\n'+'\n'.join(records)+'\n\n'+question,[routes[i] for i in targets]
 
-def extended_run(work,env,giz,model):
+def extended_run(work,env,giz,model,kv=KV,replay=None):
     report=dict(model=MODEL,revision=REVISION,sha256=FILES['model.safetensors'],
-                version=VERSION,context=LONG_CONTEXT,slots=1,kv=KV,prefill_rows=ROWS,
-                prompts=[],sustained=[],passed=False)
+                version=VERSION,context=LONG_CONTEXT,slots=1,kv=kv,prefill_rows=ROWS,
+                prompts=[],sustained=[],passed=False,diagnostic=replay is not None)
     def save():
         (work/'metrics.json').write_text(json.dumps(report,indent=2)+'\n')
-    with server(work,env,giz,model,LONG_CONTEXT) as (port,alias,p,start):
+    with server(work,env,giz,model,LONG_CONTEXT,kv) as (port,alias,p,start):
         args=(port,alias,p,start,work)
-        warm=trial(*args,0)
+        warm=trial(*args,0,capture=replay is not None)
+        report['warmup']=warm
         check(warm['correct'],'GIZ_WARMUP_ANSWER')
         check(metal_status(work,alias,port)=='METAL_READY','METAL_EXECUTION_UNCONFIRMED')
         report['reported_capacity']=check_context(work,alias,port,LONG_CONTEXT)
+        if replay is not None:
+            mode=re.search(r'\bkv\s*=\s*([^\s,;]+)',ready_line(work,alias,port),re.I)
+            reported=mode[1].lower().rstrip('.') if mode else 'unknown'
+            say('REQUESTED_KV='+str(kv),'REPORTED_KV='+reported)
+            report['reported_kv']=reported
+            save()
+            check(reported in (('16','f16','fp16') if kv==16 else ('4','q4')),
+                  'SERVER_KV_UNCONFIRMED')
+            check(report['reported_capacity']==replay['reported_capacity'],'REPLAY_CONTEXT_CHANGED')
         say('GIZ_WARMUP_83=PASS METAL=METAL_READY')
         # Estimate the tokenizer's actual cost per row, then validate each
         # prompt against the usage that came back from the running engine.
         n,tokens=64,0
         for i,(target,minimum) in enumerate(((0,1),(3500,3072),(7100,6400)),1):
-            if target:
+            if replay is not None:
+                n=replay['prompts'][i-1]['orders']
+            elif target:
                 n=round((target-70)*n/max(1,tokens-70))
                 check(65<=n<=1000,'PROMPT_CALIBRATION_FAILED')
             say('START_MANIFEST='+str(i),'ORDERS='+str(n))
-            row=trial(*args,i,shipment_case(n))
+            row=trial(*args,i,shipment_case(n),capture=replay is not None)
             tokens=row['prompt_tokens']
             row.update(orders=n,minimum_input=minimum)
             report['prompts'].append(row)
@@ -386,17 +408,27 @@ def extended_run(work,env,giz,model):
             say('ORDERS='+str(n),'PROMPT_TOKENS='+str(tokens),'EXACT='+str(row['exact_lines']),
                 'FIRST_MS='+str(row['ttft_ms']),'TOTAL_MS='+str(row['total_ms']))
             check(type(tokens) is int and minimum<=tokens<=LONG_CONTEXT-128,'PROMPT_SIZE_UNVERIFIED')
+            if replay is not None:
+                check(tokens==replay['prompts'][i-1]['prompt_tokens'],'REPLAY_MANIFEST_TOKENS_CHANGED')
         rows=report['sustained']
-        say('CONTINUOUS_TEST_SECONDS='+str(SUSTAIN_SECONDS))
+        count=len(replay['sustained']) if replay is not None else None
+        say('REPLAY_REQUESTS='+str(count) if count else 'CONTINUOUS_TEST_SECONDS='+str(SUSTAIN_SECONDS))
         begin=CLOCK()
         next_update=30
-        while CLOCK()-begin<SUSTAIN_SECONDS:
-            i=len(rows)%3+1
-            row=trial(*args,i)
+        while (len(rows)<count if count else CLOCK()-begin<SUSTAIN_SECONDS):
+            i=replay['sustained'][len(rows)]['case'] if count else len(rows)%3+1
+            row=trial(*args,i,capture=replay is not None)
             rows.append(row)
             elapsed=CLOCK()-begin
             report['elapsed_s']=round(elapsed,2)
             save()
+            if count:
+                ref=replay['sustained'][len(rows)-1]
+                check(row['prompt_tokens']==ref['prompt_tokens'],'REPLAY_PROMPT_TOKENS_CHANGED')
+                if not row['exact_lines'] and sum(not x['exact_lines'] for x in rows)<=4:
+                    say('MISS='+str(len(rows)),'CASE='+str(i),'WORDS='+str(row['words']),
+                        'FIRST_DIFF='+str(row['first_difference']),'END='+row['end'],
+                        'MISSING_LAST='+(row['expected'][-1] if row['missing_last'] else 'unconfirmed'))
             if elapsed>=next_update:
                 say('ELAPSED_S='+str(round(elapsed)),'REQUESTS='+str(len(rows)),
                     'EXACT='+str(sum(r['exact_lines'] for r in rows)))
@@ -417,11 +449,63 @@ def extended_run(work,env,giz,model):
             'FIRST3='+str(statistics.median(values[:3])),
             'LAST3='+str(statistics.median(values[-3:])))
     check(report['backend']=='METAL_READY','METAL_EXECUTION_UNCONFIRMED')
+    if replay is not None:
+        # A failed answer remains a failure. Finish both runs so their errors
+        # can be compared. Hardware and transport errors always abort.
+        report['passed']=valid==count and all(r['exact_lines'] for r in report['prompts'])
+        save()
+        return report
     check(all(r['exact_lines'] for r in report['prompts']),'MANIFEST_OUTPUT_MISMATCH')
     check(len(rows)>=6,'INSUFFICIENT_SUSTAINED_CASES')
     check(valid==len(rows),'SUSTAINED_OUTPUT_MISMATCH')
     report['passed']=True
     save()
+
+def load_replay(prior):
+    path=prior/'metrics.json'
+    check(prior.name.startswith('qwen35-9b-run.') and prior.is_dir() and not prior.is_symlink()
+          and path.is_file() and not path.is_symlink() and path.stat().st_size<2**20,
+          'CHECK_PREVIOUS_RUN')
+    ref=json.loads(path.read_text())
+    settings=dict(model=MODEL,revision=REVISION,sha256=FILES['model.safetensors'],
+                  version=VERSION,context=LONG_CONTEXT,slots=1,kv=KV,prefill_rows=ROWS,
+                  backend='METAL_READY',reported_capacity=LONG_CONTEXT)
+    check(all(ref.get(k)==v for k,v in settings.items()),'PREVIOUS_RUN_SETTINGS_MISMATCH')
+    prompts,rows=ref['prompts'],ref['sustained']
+    check(len(prompts)==3 and all(type(r['orders']) is int and 3<=r['orders']<=1000 for r in prompts)
+          and 6<=len(rows)<=128 and all(type(r['case']) is int and r['case']==i%3+1
+          for i,r in enumerate(rows)),'INVALID_REPLAY_SEQUENCE')
+    check(all(type(r['prompt_tokens']) is int and 0<r['prompt_tokens']<=LONG_CONTEXT-128
+              for r in prompts+rows),'PREVIOUS_USAGE_MISSING')
+    return ref
+
+def compare_kv(work,env,giz,model,ref):
+    reports=[]
+    for kv in (4,16):
+        stage=work/('kv'+str(kv))
+        stage.mkdir()
+        say('REPLAY_KV='+str(kv),'CTX='+str(LONG_CONTEXT))
+        idle()
+        headroom(WEIGHT_BYTES)
+        try:
+            reports.append(extended_run(stage,env,giz,model,kv,ref))
+        except Exception:
+            failure_hint(stage)
+            raise
+    def fingerprints(report):
+        return [r['prompt_sha256'] for r in [report['warmup']]+report['prompts']+report['sustained']]
+    check(fingerprints(reports[0])==fingerprints(reports[1]),'REPLAY_INPUTS_CHANGED')
+    say('SAME_PROMPTS_AND_ORDER=PASS')
+    def exact(items):
+        return '%d/%d'%(sum(x['exact_lines'] for x in items),len(items))
+    for label,report in zip(('ORIGINAL','KV4','KV16'),[ref]+reports):
+        rows=report['sustained']
+        per_case=[exact([x for x in rows if x['case']==i]) for i in (1,2,3)]
+        say(label,'LONG='+exact(report['prompts']),'ALL='+exact(rows),
+            'CASES_1_2_3='+','.join(per_case),
+            'MISSES='+str([i for i,x in enumerate(rows,1) if not x['exact_lines']][:12]))
+    say('KV_REPLAY_COMPLETE=YES')
+    check(all(r['passed'] for r in reports),'REPLAY_OUTPUT_MISMATCH')
 
 def failure_hint(work):
     # Report only fixed diagnostic codes. Do not copy prompts or credentials.
@@ -500,7 +584,7 @@ def assets(lab,work,cached_only=False):
     say('TEXT_ASSETS_SHA256=PASS')
     return model
 
-def bench(lab,extended=False):
+def bench(lab,extended=False,replay=None):
     root=lab/'.giz'
     giz=root/'bin/giz'
     check(giz.is_file() and os.access(giz,os.X_OK) and root.resolve() in giz.resolve().parents
@@ -521,9 +605,13 @@ def bench(lab,extended=False):
         check(re.search(r'Apple\s+M4|\bmetal\b',devices,re.I) and not re.search(
             r'no (?:compatible |available )?(?:metal )?(?:gpu|devices)|metal (?:is )?(?:unavailable|disabled)',
             devices,re.I),'METAL_UNAVAILABLE')
-        say('GIZ_VERSION='+VERSION,'CTX='+str(LONG_CONTEXT if extended else 2048),
-            'SLOTS=1 DRAFTS=0 KV='+str(KV),'ROWS='+str(ROWS))
-        model=assets(lab,work,cached_only=extended)
+        long_run=extended or replay is not None
+        say('GIZ_VERSION='+VERSION,'CTX='+str(LONG_CONTEXT if long_run else 2048),
+            'SLOTS=1 DRAFTS=0 KV='+('4,16' if replay is not None else str(KV)),'ROWS='+str(ROWS))
+        model=assets(lab,work,cached_only=long_run)
+        if replay is not None:
+            compare_kv(work,env,giz,model,replay)
+            return
         headroom(WEIGHT_BYTES)
         if extended:
             extended_run(work,env,giz,model)
@@ -543,10 +631,17 @@ def main():
           int(command('/usr/sbin/sysctl','-n','hw.memsize'))>=16*GIB,'CHECK_HARDWARE')
     os.umask(0o077)
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--extended',action='store_true',help='Use cached assets and run 8K tests')
+    modes=parser.add_mutually_exclusive_group()
+    modes.add_argument('--extended',action='store_true',help='Use cached assets and run 8K tests')
+    modes.add_argument('--compare-kv',type=Path,metavar='PREVIOUS_RUN',
+                       help='Replay the saved order and prompt sizes at KV4 and KV16')
     parser.add_argument('lab',nargs='?',type=Path)
     opts=parser.parse_args()
-    if opts.lab is None:
+    if opts.compare_kv is not None:
+        check(opts.lab is None,'SPECIFY_ONLY_PREVIOUS_RUN')
+        prior=opts.compare_kv.expanduser().absolute()
+        lab=prior.parent
+    elif opts.lab is None:
         labs=[d for d in HOME.glob('swarm-gizbench-v1.*') if (d/'.giz/bin/giz').is_file()]
         check(len(labs)==1,'SPECIFY_V1_LAB')
         lab=labs[0]
@@ -558,7 +653,7 @@ def main():
     with (lab/'.qwen35-9b.lock').open('a') as lock:
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: raise Stop('BENCH_ALREADY_RUNNING')
-        bench(lab,opts.extended)
+        bench(lab,opts.extended,load_replay(prior) if opts.compare_kv is not None else None)
 
 if __name__=='__main__':
     def interrupted(*args): raise KeyboardInterrupt
