@@ -15,6 +15,10 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+#[path = "json_object_tests.rs"]
+mod json_object_tests;
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RuntimeContextV176 {
     pub generation_n_ctx: Option<u64>,
@@ -340,6 +344,17 @@ fn apply_direct_reasoning_v180(body: &mut Value) {
     body["reasoning_effort"] = json!("none");
     body["chat_template_kwargs"] =
         json!({"enable_thinking":false});
+}
+
+fn apply_object_schema(body: &mut Value, engine: InferenceEngineV190) {
+    body["json_schema"] = json!({"type": "object"});
+    // The Mac Gemma process also serves free-form requests with thinking
+    // enabled. Keep the direct-answer setting local to the JSON request.
+    if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && engine == InferenceEngineV190::LlamaCpp
+    {
+        body["chat_template_kwargs"] = json!({"enable_thinking": false});
+    }
 }
 
 fn apply_gizinfer_reasoning_v190(body:&mut Value,direct:bool){
@@ -767,10 +782,13 @@ impl ProductionLlamaClient {
         if giz_planner_v190 {
             apply_gizinfer_reasoning_v190(&mut body,true);
         }
-        if !giz_planner_v190 && self.engine_v190!=InferenceEngineV190::GizInfer && adaptive_execution && generation.mode == "json" {
-            body["json_schema"] = json!({
-                "type": "object"
-            });
+        // llama.cpp accepts the same object constraint with or without
+        // adaptive execution. Preserve the existing gates for other engines.
+        if !giz_planner_v190 && generation.mode == "json"
+            && (self.engine_v190 == InferenceEngineV190::LlamaCpp
+                || (self.engine_v190 == InferenceEngineV190::Zinc && adaptive_execution))
+        {
+            apply_object_schema(&mut body, self.engine_v190);
         }
 
         let started = Instant::now();
@@ -1306,9 +1324,7 @@ impl ProductionLlamaClient {
     ]
 });
         } else if generation.mode == "json" {
-            body["json_schema"] = json!({
-                "type": "object"
-            });
+            apply_object_schema(&mut body, self.engine_v190);
         }
 
         let started = Instant::now();

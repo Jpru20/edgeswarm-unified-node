@@ -41,25 +41,31 @@ fn is_code_generation_prompt_v2(prompt: &str) -> bool {
 }
 
 fn is_json_response_prompt_v2(prompt: &str) -> bool {
-    let text = prompt.to_lowercase();
+    use regex::Regex;
+    use std::sync::LazyLock;
 
-    [
-        "return valid json only",
-        "return json only",
-        "return only valid json",
-        "return only json",
-        "output valid json only",
-        "output json only",
-        "output only valid json",
-        "output only json",
-        "use keys:",
-        "\"summary\"",
-        "\"risks\"",
-        "\"recommended_fixes\"",
-        "\"next_actions\"",
-    ]
-    .iter()
-    .any(|token| text.contains(token))
+    // The local schema fixes the root to an object. Match the requested
+    // output shape, not quoted field names, example data or nested arrays.
+    static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?im)(?:^|[.!?;:,]\s+|\b(?:and|then)\s+)\s*(?:[-*]\s+)?",
+            r"(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?",
+            r"(?:return|output|respond\s+with|provide|produce|emit)\s+",
+            r"(?:(?<prefix>only|just)\s+)?(?:(?:a\s+single|a|an|one|single)\s+)?",
+            r"(?:raw\s+)?(?:valid\s+)?json\b(?:\s+(?<suffix>only)\b)?",
+            r"(?:\s*[,;:]?\s+(?:(?:as|in)\s+)?(?:(?:a|an|one)\s+)?",
+            r"(?:(?:top[- ]level|root|json)\s+)*",
+            r"(?<shape>objects?|arrays?|lists?|lines?|strings?|values?|numbers?|booleans?)\b)?"
+        )).expect("JSON output instruction")
+    });
+    let Some(request) = REQUEST.captures(prompt) else {
+        // Preserve the explicit key-list contract used by earlier adapters.
+        return prompt.to_lowercase().contains("use keys:");
+    };
+    match request.name("shape") {
+        Some(shape) => shape.as_str().eq_ignore_ascii_case("object"),
+        None => request.name("prefix").is_some() || request.name("suffix").is_some(),
+    }
 }
 
 pub fn production_generation_settings_v1(
@@ -281,6 +287,46 @@ mod tests {
 #[cfg(test)]
 mod explicit_json_order_budget_v1_tests {
     use super::*;
+
+    #[test]
+    fn object_directives_preserve_budget_and_leave_other_outputs_alone() {
+        for policy in [production_generation_settings_v1, production_generation_settings_adaptive_v1] {
+            for prompt in [
+                "Route this ticket. Return only a JSON object with string fields queue and priority.",
+                "Return JSON only with fields sentiment and renew.",
+                "Return just a JSON object with action and seats.",
+                "Return only one JSON object. Each value is an array.",
+                "Please OUTPUT a single valid JSON object containing an array of IDs.",
+                "Provide just one JSON object.\nUse keys: a, b.",
+                "Return raw valid JSON only.",
+                "Extract fields and return a JSON object.",
+                "Extract fields. Use keys: id, date.",
+                "From the message, return just a JSON object.",
+            ] {
+                let settings = policy(prompt, None, Some(512));
+                assert_eq!(settings.mode, "json", "{prompt}");
+                assert_eq!(settings.max_tokens, 512);
+                assert_eq!(policy(prompt, Some("exact_extraction"), Some(512)).mode, "exact_extraction");
+            }
+            for prompt in [
+                "Return just a JSON array of order ID strings.",
+                "Return only JSON arrays.",
+                "Return a JSON array of records. Use keys: id, date.",
+                "Output only valid JSON as an array of objects.",
+                "Return JSON only, as a top-level array.",
+                "Return only JSON Lines.",
+                "Return only JSON strings.",
+                "Write a customer email. Explain how to return a JSON object.",
+                "Please do not return only a JSON object.",
+                "Explain \"return only a JSON object\" in prose.",
+                "Write a story about \"risks\" and \"summary\".",
+                "Convert this JSON object to a plain text paragraph.",
+            ] {
+                assert_eq!(policy(prompt, None, Some(512)).mode, "general", "{prompt}");
+            }
+            assert_eq!(policy("Return code only. Write a function. Return JSON only.", None, Some(512)).mode, "code");
+        }
+    }
 
     #[test]
     fn equivalent_json_instructions_preserve_budget() {
