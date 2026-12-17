@@ -9,7 +9,8 @@ from pathlib import Path
 REPO = "Jpru20/edgeswarm-unified-node"
 REMOTE = "https://github.com/" + REPO + ".git"
 BRANCH = "candidate/v190-macos-json-20261217"
-REV = "e98886681422ccd8d39f5a72f3d7a11c07e94ee3"
+PREVIOUS = "e98886681422ccd8d39f5a72f3d7a11c07e94ee3"
+REV = "0483e7b2a39468e77ea81b8eb285f03066ebea91"
 TAG = "v1.9.0-macos-rc1"
 BASELINE = "c6ef7f92a6837f194aa68c49f01aa19d2593a8d1"
 HARNESS = "0618185047b57259e6be93ef34c4bf4253f5c4d3ff48c92aca7f21ae427048ce"
@@ -222,17 +223,23 @@ def replay(b,work,exe,session,jobs,mac=True):
                 check(req["model"]=="local-model" and req["messages"]==[dict(role="user",content=job["prompt"])],"PROMPT_OR_ORDER")
                 check(req["stream"] is stream and req["max_tokens"]==512,"TRANSPORT_OR_BUDGET")
                 check("response_format" not in req and ("json_schema" in req)==obj,"SCHEMA_SCOPE")
-                if obj:
-                    check(req["json_schema"]=={"type":"object"},"BAD_SCHEMA")
-                    if mac: check(req.get("chat_template_kwargs",{}).get("enable_thinking") is False,"OBJECT_THINKING")
-                if mac: check(req.get("cache_prompt") is False,"CACHE_POLICY")
+                if obj: check(req["json_schema"]=={"type":"object"},"BAD_SCHEMA")
+                if mac:
+                    check(req.get("cache_prompt") is False,"CACHE_POLICY")
+                    check(req.get("chat_template_kwargs",{}).get("enable_thinking") is False,
+                          "DIRECT_ANSWER_NOT_REQUESTED_"+job["id"])
+                name=("%02d-"%(i+1))+job["id"]
+                prior=work.parent/"replay"/(name+".request.json")
+                if mac and work.name!="replay" and prior.is_file() and not prior.is_symlink():
+                    old=json.loads(prior.read_bytes())
+                    changed={key for key in set(old)|set(req) if old.get(key)!=req.get(key)}
+                    check(changed<={"chat_template_kwargs"},"RETRY_REQUEST_DRIFT_"+name)
                 check(proc.poll() is None and b.listener(upstream,proc.pid),"LOST_SERVER")
                 b.pressure()
                 b.idle()
                 before=time.monotonic()
                 raw=forward(upstream,"POST",self.path,wire)
                 elapsed=round((time.monotonic()-before)*1000,1)
-                name=("%02d-"%(i+1))+job["id"]
                 (work/(name+".request.json")).write_bytes(wire)
                 (work/(name+(".sse" if stream else ".json"))).write_bytes(raw)
                 answer,finish,thinking=raw_reply(raw,stream)
@@ -241,6 +248,10 @@ def replay(b,work,exe,session,jobs,mac=True):
                 row["grade"]=b.score_job(job,row)
                 rows.append(row)
                 self.reply(raw,"text/event-stream" if stream else "application/json")
+                if job["lane"]=="dispatch":
+                    say("REQUEST="+str(i+1),"CASE="+job["id"],"STREAM="+str(stream),
+                        "FINISH="+str(finish),"THINKING="+str(thinking),
+                        "ANSWER_CHARS="+str(len(answer.strip())),"EXACT="+str(row["grade"]["ok"]))
                 if (i+1)%5==0: say("NODE_REQUESTS=%d/60"%(i+1))
             except Exception as e:
                 errors.append(str(e) if isinstance(e,Stop) else type(e).__name__)
@@ -289,7 +300,7 @@ def report(b,work,rows):
             "MEDIAN_MS=%.1f"%statistics.median(r["total_ms"] for r in group))
     correct=sum(r["grade"]["ok"] for r in objects)
     fmt=sum("format" in r["grade"]["issues"] for r in objects)
-    say("WIRE_SCHEMA=40/40","UNCHANGED_CONTROLS=20/20","RETURN_PATH=60/60",
+    say("WIRE_OBJECT_SCHEMA=40/40","NO_OBJECT_SCHEMA=20/20","RETURN_PATH=60/60",
         "OBJECTS=%d/40"%correct,"FORMAT_ERRORS="+str(fmt))
     # Compare against the actual Gemma native-JSON run. Do not repair replies.
     previous={"support":10,"feedback":10,"sales":10,"meeting":8,"dispatch":2,"rewrite":10}
@@ -469,9 +480,23 @@ def checkout(resume):
     if resume is None:
         run(root,"CLONE",["git","clone","--quiet","--depth=1","--single-branch","-b",BRANCH,REMOTE,repo])
         run(root,"BENCH_FETCH",["git","fetch","--quiet","--no-tags","--depth=1","origin",BASELINE],cwd=repo)
+    elif get("git","rev-parse","HEAD",cwd=repo)==PREVIOUS:
+        check(not get("git","status","--porcelain","--untracked-files=all",cwd=repo),"SOURCE_CHANGED")
+        check(get("git","remote","get-url","origin",cwd=repo)==REMOTE,"SOURCE_REMOTE")
+        check(get("git","branch","--show-current",cwd=repo)==BRANCH,"SOURCE_BRANCH")
+        # Pin the exact child of the previously verified candidate. The existing
+        # build directory, signed registry and saved replay are never reset.
+        run(root,"CANDIDATE_FETCH",["git","fetch","--quiet","--no-tags","--depth=2","origin",REV],cwd=repo)
+        check(get("git","rev-parse","FETCH_HEAD",cwd=repo)==REV and
+              get("git","rev-parse",REV+"^",cwd=repo)==PREVIOUS,"CANDIDATE_PARENT")
+        run(root,"CANDIDATE_ADVANCE",["git","merge","--ff-only",REV],cwd=repo)
     check(get("git","rev-parse","HEAD",cwd=repo)==REV,"SOURCE_PIN")
     check(not get("git","status","--porcelain","--untracked-files=all",cwd=repo),"SOURCE_CHANGED")
     b=harness(repo)
+    prior=root/"replay"
+    if prior.is_dir() and not prior.is_symlink() and (prior/"node.log").is_file():
+        say("PREVIOUS_REPLAY="+str(prior))
+        saved_diagnostics(b,prior)
     if resume is not None: say("RESUME=VERIFIED_SOURCE_AND_BUILD_DIRECTORY")
     say("BENCH_SHA256=PASS")
     return root,repo,b
