@@ -120,6 +120,68 @@ def raw_reply(raw,stream):
     check(done,"SSE_INCOMPLETE")
     return answer,finish,thinking or "<think>" in answer
 
+def saved_diagnostics(b,work):
+    # Reconstruct the verified synthetic order without calling the model.
+    # Never print the text of the request, reply or hidden reasoning.
+    import random
+    jobs=[]
+    for repeat in (1,2):
+        group=b.business_cases()
+        random.Random(1900+repeat).shuffle(group)
+        jobs.extend(group)
+    def read(name,limit=4194304):
+        path=work/name
+        check(not path.is_symlink() and path.is_file() and path.stat().st_size<=limit,"INVALID_TRACE_"+name)
+        return path.read_bytes()
+    check(json.loads(read("requests.json"))["prompts"]==[j["prompt"] for j in jobs],"PRIOR_PROMPTS")
+    log=read("node.log").decode(errors="replace")
+    matches=re.findall(r'Err.*?value:\s*"(production_[a-z0-9_]{1,80})"',log)
+    reason=matches[-1] if matches else "UNCONFIRMED"
+    results=[json.loads(line) for line in read("node-replies.jsonl").splitlines()]
+    saved=[]
+    for i,job in enumerate(jobs):
+        name=("%02d-"%(i+1))+job["id"]
+        stream=i>=30
+        source=name+(".sse" if stream else ".json")
+        if not (work/source).is_file(): break
+        req=json.loads(read(name+".request.json"))
+        check(req["messages"]==[dict(role="user",content=job["prompt"])] and req["stream"] is stream,"TRACE_ORDER")
+        raw=read(source)
+        answer,finish,thinking=raw_reply(raw,stream)
+        row=dict(text=answer,finish=finish,reasoning=thinking)
+        grade=b.score_job(job,row)
+        recorded=i<len(results)
+        if recorded:
+            expected=json.loads(answer) if job["lane"] in OBJECTS else {"response":answer.strip()}
+            check(results[i]["answer"]==expected and results[i]["finish"]==finish
+                  and results[i]["stream"] is stream,"SAVED_NODE_OUTPUT_"+str(i+1))
+        saved.append((job["lane"],grade,thinking))
+        if not recorded:
+            usage={} if stream else json.loads(raw).get("usage") or {}
+            limit=req.get("max_tokens")
+            tokens=usage.get("completion_tokens")
+            template=req.get("chat_template_kwargs") or {}
+            say("REQUEST="+str(i+1),"CASE="+job["id"],"STREAM="+str(stream),
+                "SCHEMA="+str("json_schema" in req),"THINKING_SETTING="+str(template.get("enable_thinking","default")))
+            say("FINISH="+str(finish),"MAX_TOKENS="+str(limit),"COMPLETION_TOKENS="+str(tokens),
+                "HAS_REASONING="+str(thinking),"ANSWER_CHARS="+str(len(answer.strip())))
+            if reason=="production_reasoning_budget_exhausted" and not stream:
+                msg=json.loads(raw)["choices"][0]["message"]
+                check(finish=="length" and msg.get("reasoning_content") and not answer.strip()
+                      and isinstance(limit,int) and tokens==limit>0,"BUDGET_EVIDENCE_MISMATCH")
+                say("REASONING_BUDGET_EXHAUSTED=CONFIRMED")
+    say("RAW_RESPONSES="+str(len(saved)),"RUST_REPLIES="+str(len(results)),"RUST_ERROR="+reason)
+    for lane in OBJECTS+("dispatch","rewrite"):
+        group=[(g,t) for l,g,t in saved[:len(results)] if l==lane]
+        if not group: continue
+        key="screen_ok" if lane=="rewrite" else "ok"
+        say("COMPLETED_"+lane.upper()+"=%d/%d"%(sum(g[key] for g,t in group),len(group)),
+            "THINKING="+str(sum(t for g,t in group)),
+            "FORMAT_ERRORS="+str(sum("format" in g["issues"] for g,t in group)))
+    if len(saved)==len(results)<60:
+        say("NEXT_REQUEST="+str(len(saved)+1),"NEXT_CASE="+jobs[len(saved)]["id"])
+    return reason
+
 def forward(port,method,path,raw):
     con=http.client.HTTPConnection(HOST,port,timeout=215)
     try:
@@ -198,7 +260,11 @@ def replay(b,work,exe,session,jobs,mac=True):
                     b.vm_sample(proc.pid,"NODE",start,work)
                     server.handle_request()
                     if errors: raise Stop(errors[0])
-                check(node.returncode==0 and len(rows)==60,"RUST_REPLAY_INCOMPLETE_"+str(len(rows)))
+                if node.returncode!=0 or len(rows)!=60:
+                    say("NODE_EXIT="+str(node.returncode),"SAVED_REPLAY="+str(work))
+                    try: saved_diagnostics(b,work)
+                    except Exception as e: say("SUMMARY_UNAVAILABLE="+type(e).__name__)
+                    raise Stop("RUST_REPLAY_INCOMPLETE_"+str(len(rows)))
             finally:
                 if node.poll() is None: b.stop_group(node)
     parsed=(work/"node-replies.jsonl").read_text().splitlines()
@@ -276,7 +342,9 @@ def benchmark(b,root,exe,original):
         jobs=[cases[x["id"]] for x in old["results"]]
         b.headroom(model.stat().st_size)
         work=root/"replay"
-        work.mkdir()
+        if work.exists():
+            work=Path(tempfile.mkdtemp(dir=root,prefix="replay-retry."))
+        else: work.mkdir()
         (work/"tmp").mkdir()
         say("REPLAY="+str(work))
         with isolated_server(b,work,model) as session:
@@ -395,7 +463,7 @@ def checkout(resume):
         for path in (root/"source",root/"build"):
             check(path.is_dir() and not path.is_symlink() and path.stat().st_uid==os.geteuid()
                   and not path.stat().st_mode & 0o022,"RESUME_TREE_INVALID")
-        check(not (root/"replay").exists(),"REPLAY_ALREADY_STARTED")
+        check(not (root/"build/release/bundle/macos/Swarm.app").exists(),"PACKAGE_ALREADY_BUILT")
     repo=root/"source"
     say("WORK="+str(root),"REV="+REV)
     if resume is None:
@@ -412,9 +480,18 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--prerelease",action="store_true")
     parser.add_argument("--resume",type=Path,help="Reuse a clean checkout and Cargo build after a test stop")
-    parser.add_argument("baseline",type=Path)
+    parser.add_argument("--diagnose",type=Path,help="Inspect a saved replay without inference or writes")
+    parser.add_argument("baseline",type=Path,nargs="?")
     opt=parser.parse_args()
     check(platform.system()=="Darwin" and platform.machine()=="arm64","APPLE_SILICON_REQUIRED")
+    if opt.diagnose is not None:
+        check(not opt.prerelease and not opt.resume and not opt.baseline,"DIAGNOSE_ONLY")
+        work=opt.diagnose.expanduser().absolute()
+        check(work.parent.parent==HOME and work.parent.name.startswith("swarm-v190-macos-json.")
+              and work.name.startswith("replay") and work.resolve()==work,"REPLAY_LOCATION")
+        saved_diagnostics(harness(work.parent/"source"),work)
+        return
+    check(opt.baseline is not None,"BASELINE_REQUIRED")
     os.umask(0o022)  # Build distributable modes inside a private mkdtemp directory.
     for var in ("GIT_DIR","GIT_WORK_TREE","GIT_INDEX_FILE","CARGO_BUILD_TARGET"):
         check(not os.environ.get(var),"UNSET_"+var)
