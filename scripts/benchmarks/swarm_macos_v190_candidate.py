@@ -9,8 +9,8 @@ from pathlib import Path
 REPO = "Jpru20/edgeswarm-unified-node"
 REMOTE = "https://github.com/" + REPO + ".git"
 BRANCH = "candidate/v190-macos-json-20261217"
-PREVIOUS = "e98886681422ccd8d39f5a72f3d7a11c07e94ee3"
-REV = "0483e7b2a39468e77ea81b8eb285f03066ebea91"
+PREVIOUS = "0483e7b2a39468e77ea81b8eb285f03066ebea91"
+REV = "44d5ae0a0259b7e4f9aa5fda9ce2eb88e411b41b"
 TAG = "v1.9.0-macos-rc1"
 BASELINE = "c6ef7f92a6837f194aa68c49f01aa19d2593a8d1"
 HARNESS = "0618185047b57259e6be93ef34c4bf4253f5c4d3ff48c92aca7f21ae427048ce"
@@ -194,7 +194,7 @@ def forward(port,method,path,raw):
     finally:
         con.close()
 
-def replay(b,work,exe,session,jobs,mac=True):
+def replay(b,work,exe,session,jobs,mac=True,comparison=None):
     upstream,proc,start=session
     rows=[]
     errors=[]
@@ -222,18 +222,24 @@ def replay(b,work,exe,session,jobs,mac=True):
                 stream=i>=30
                 check(req["model"]=="local-model" and req["messages"]==[dict(role="user",content=job["prompt"])],"PROMPT_OR_ORDER")
                 check(req["stream"] is stream and req["max_tokens"]==512,"TRANSPORT_OR_BUDGET")
-                check("response_format" not in req and ("json_schema" in req)==obj,"SCHEMA_SCOPE")
-                if obj: check(req["json_schema"]=={"type":"object"},"BAD_SCHEMA")
+                array=mac and job["lane"]=="dispatch"
+                check("response_format" not in req and ("json_schema" in req)==(obj or array),"SCHEMA_SCOPE")
+                if obj or array:
+                    check(req["json_schema"]=={"type":"array" if array else "object"},"BAD_SCHEMA")
                 if mac:
                     check(req.get("cache_prompt") is False,"CACHE_POLICY")
                     check(req.get("chat_template_kwargs",{}).get("enable_thinking") is False,
                           "DIRECT_ANSWER_NOT_REQUESTED_"+job["id"])
                 name=("%02d-"%(i+1))+job["id"]
-                prior=work.parent/"replay"/(name+".request.json")
-                if mac and work.name!="replay" and prior.is_file() and not prior.is_symlink():
+                if comparison is not None:
+                    prior=comparison/(name+".request.json")
+                    check(prior.is_file() and not prior.is_symlink() and prior.stat().st_size<=1048576,
+                          "COMPARISON_REQUEST_MISSING_"+name)
                     old=json.loads(prior.read_bytes())
-                    changed={key for key in set(old)|set(req) if old.get(key)!=req.get(key)}
-                    check(changed<={"chat_template_kwargs"},"RETRY_REQUEST_DRIFT_"+name)
+                    if array:
+                        check("json_schema" not in old,"COMPARISON_ALREADY_CONSTRAINED")
+                        old["json_schema"]={"type":"array"}
+                    check(old==req,"RETRY_REQUEST_DRIFT_"+name)
                 check(proc.poll() is None and b.listener(upstream,proc.pid),"LOST_SERVER")
                 b.pressure()
                 b.idle()
@@ -244,7 +250,7 @@ def replay(b,work,exe,session,jobs,mac=True):
                 (work/(name+(".sse" if stream else ".json"))).write_bytes(raw)
                 answer,finish,thinking=raw_reply(raw,stream)
                 row=dict(id=job["id"],lane=job["lane"],text=answer,finish=finish,reasoning=thinking,
-                         stream=stream,object_schema=obj,total_ms=elapsed)
+                         stream=stream,object_schema=obj,array_schema=array,total_ms=elapsed)
                 row["grade"]=b.score_job(job,row)
                 rows.append(row)
                 self.reply(raw,"text/event-stream" if stream else "application/json")
@@ -300,12 +306,16 @@ def report(b,work,rows):
             "MEDIAN_MS=%.1f"%statistics.median(r["total_ms"] for r in group))
     correct=sum(r["grade"]["ok"] for r in objects)
     fmt=sum("format" in r["grade"]["issues"] for r in objects)
-    say("WIRE_OBJECT_SCHEMA=40/40","NO_OBJECT_SCHEMA=20/20","RETURN_PATH=60/60",
+    arrays=[r for r in rows if r["lane"]=="dispatch"]
+    array_fmt=sum("format" in r["grade"]["issues"] for r in arrays)
+    say("WIRE_OBJECT_SCHEMA=40/40","WIRE_ARRAY_SCHEMA=%d/10"%sum(r["array_schema"] for r in arrays),
+        "REWRITE_UNCONSTRAINED=10/10","RETURN_PATH=60/60",
         "OBJECTS=%d/40"%correct,"FORMAT_ERRORS="+str(fmt))
+    say("DISPATCH_FORMAT_ERRORS="+str(array_fmt))
     # Compare against the actual Gemma native-JSON run. Do not repair replies.
     previous={"support":10,"feedback":10,"sales":10,"meeting":8,"dispatch":2,"rewrite":10}
     regressions=[k for k,v in previous.items() if summary[k].get("correct",summary[k].get("screen_ok"))<v]
-    ok=not regressions and not fmt
+    ok=not regressions and not fmt and not array_fmt
     (work/"metrics.json").write_text(json.dumps(dict(commit=REV,results=rows,summary=summary,
         raw_object_correct=correct,quality_met=ok,regressions=regressions),indent=2))
     say("BASELINE_REGRESSIONS="+(",".join(regressions) or "NONE"))
@@ -340,7 +350,18 @@ def rust_tests(root,repo):
     check(TEST+": test" in get(exes[0],"--list","--ignored"),"NO_REPLAY_TEST")
     return exes[0]
 
-def benchmark(b,root,exe,original):
+def benchmark(b,root,exe,original,comparison=None):
+    if comparison is not None:
+        comparison=comparison.expanduser().absolute()
+        check(comparison.parent.parent==HOME and comparison.parent.name.startswith("swarm-v190-macos-json.")
+              and comparison.name.startswith("replay-retry.") and comparison.resolve()==comparison,
+              "INVALID_COMPARISON_PATH")
+        previous=comparison/"metrics.json"
+        check(previous.is_file() and not previous.is_symlink() and previous.stat().st_size<8388608,
+              "COMPARISON_METRICS_MISSING")
+        meta=json.loads(previous.read_bytes())
+        check(meta["commit"]==PREVIOUS and len(meta["results"])==60,"COMPARISON_SOURCE")
+        say("COMPARE_PREVIOUS="+str(comparison))
     lab=original.parent
     check(lab.parent==HOME and lab.name.startswith("swarm-gizbench-v1.") and not lab.is_symlink()
           and lab.stat().st_uid==os.geteuid() and not lab.stat().st_mode & 0o022,"LAB_LOCATION")
@@ -359,7 +380,9 @@ def benchmark(b,root,exe,original):
         (work/"tmp").mkdir()
         say("REPLAY="+str(work))
         with isolated_server(b,work,model) as session:
-            rows=replay(b,work,exe,session,jobs)
+            rows=replay(b,work,exe,session,jobs,comparison=comparison)
+        if comparison is not None:
+            say("UNCHANGED_REQUESTS=50/50 ARRAY_SCHEMA_ONLY=10/10")
         check(digest(b.LLAMA_PATH)==LLAMA and digest(original/"metrics.json")==old["metrics_sha256"],"INPUT_CHANGED")
         return report(b,work,rows)
 
@@ -396,16 +419,15 @@ def package(root,repo,b):
         config=next((x for x in choices if x.is_file()),config)
     check(config.is_file() and config.stat().st_uid==os.geteuid(),"LOCAL_RELEASE_CONFIG_REQUIRED")
     key=HOME/".tauri/edgeswarm-updater-v2.key"
-    env=dict(os.environ)
-    env.setdefault("TAURI_SIGNING_PRIVATE_KEY",str(key))
-    check(key.is_file() or env["TAURI_SIGNING_PRIVATE_KEY"]!=str(key),"LOCAL_UPDATER_KEY_REQUIRED")
-    env.setdefault("TAURI_SIGNING_PRIVATE_KEY_PASSWORD","")
+    check(key.is_file() and key.stat().st_size>0 and key.stat().st_uid==os.geteuid(),"LOCAL_UPDATER_KEY_REQUIRED")
+    env=dict(os.environ,SWARM_MAC_INTERACTIVE_SIGNING="1")
     standard=HOME/"edgeswarm-runtime-build/release/macos-arm64/current"
     runtime=standard if (standard/"llama-server").is_file() and digest(standard/"llama-server")==LLAMA else b.LLAMA_PATH.parent
     env["EDGESWARM_MACOS_LLAMA_RUNTIME_DIR"]=str(runtime)
     b.idle()
     run(root,"FRONTEND",["npm","ci","--no-audit","--no-fund"],cwd=repo)
     check(get("git","rev-parse","HEAD",cwd=repo)==REV and not get("git","status","--porcelain","--untracked-files=no",cwd=repo),"SOURCE_CHANGED")
+    say("SIGNING=TAURI_LOCAL_PASSWORD_PROMPT_AFTER_APP_SEAL")
     log=run(root,"SIGNED_BUILD",["bash","scripts/build-macos-release.sh",config,root/"build",REV],
             cwd=repo,env=env,timeout=5400)
     buildlog=log.read_text(errors="replace")
@@ -441,8 +463,9 @@ def publish(root,files):
     check(get("git","ls-remote",REMOTE,"refs/heads/"+BRANCH).split()[0]==REV,"CANDIDATE_MOVED")
     gh=["gh","release"]
     scope=["--repo",REPO]
-    note=("Swarm 1.9.0 for Apple Silicon. Improves JSON object handling on the node for streamed and "
-          "non-streamed replies. Includes the existing Metal runtime. Beta build with ad hoc app signing "
+    note=("Swarm 1.9.0 for Apple Silicon. Improves JSON objects and short JSON array replies for "
+          "streaming and non-streaming requests. Review generated lists before acting on them. "
+          "Includes the existing Metal runtime. Beta build with ad hoc app signing "
           "and a signed updater archive. Apple notarization is pending.")
     say("BETA_RELEASE="+TAG,"LATEST=false","UPDATER_PROMOTION=false")
     run(root,"DRAFT",gh+["create",TAG,*scope,"--target",REV,"--draft","--prerelease","--latest=false",
@@ -505,30 +528,34 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--prerelease",action="store_true")
     parser.add_argument("--resume",type=Path,help="Reuse a clean checkout and Cargo build after a test stop")
+    parser.add_argument("--compare-replay",type=Path,help="Compare all wire requests with the previous complete replay")
     parser.add_argument("--diagnose",type=Path,help="Inspect a saved replay without inference or writes")
     parser.add_argument("baseline",type=Path,nargs="?")
     opt=parser.parse_args()
     check(platform.system()=="Darwin" and platform.machine()=="arm64","APPLE_SILICON_REQUIRED")
     if opt.diagnose is not None:
-        check(not opt.prerelease and not opt.resume and not opt.baseline,"DIAGNOSE_ONLY")
+        check(not opt.prerelease and not opt.resume and not opt.baseline and not opt.compare_replay,"DIAGNOSE_ONLY")
         work=opt.diagnose.expanduser().absolute()
         check(work.parent.parent==HOME and work.parent.name.startswith("swarm-v190-macos-json.")
               and work.name.startswith("replay") and work.resolve()==work,"REPLAY_LOCATION")
         saved_diagnostics(harness(work.parent/"source"),work)
         return
     check(opt.baseline is not None,"BASELINE_REQUIRED")
+    check(sys.stdin.isatty(),"LOCAL_TERMINAL_REQUIRED_FOR_TAURI")
+    for var in ("TAURI_SIGNING_PRIVATE_KEY","TAURI_SIGNING_PRIVATE_KEY_PATH","TAURI_SIGNING_PRIVATE_KEY_PASSWORD"):
+        os.environ.pop(var,None)
     os.umask(0o022)  # Build distributable modes inside a private mkdtemp directory.
     for var in ("GIT_DIR","GIT_WORK_TREE","GIT_INDEX_FILE","CARGO_BUILD_TARGET"):
         check(not os.environ.get(var),"UNSET_"+var)
     root,repo,b=checkout(opt.resume)
     try:
         exe=rust_tests(root,repo)
-        ok=benchmark(b,root,exe,opt.baseline.expanduser().absolute())
+        ok=benchmark(b,root,exe,opt.baseline.expanduser().absolute(),opt.compare_replay)
+        check(ok,"REGRESSION_REVIEW_BEFORE_BUILD")
         files=package(root,repo,b)
     except b.Stop as e: raise Stop(str(e)) from None
     say("SIGNED_ARTIFACTS=READY")
     if opt.prerelease:
-        check(ok,"REGRESSION_REVIEW_BEFORE_PUBLICATION")
         publish(root,files)
     say("BACKEND_UNCHANGED=YES LIVE_UPDATER_UNCHANGED=YES INSTALLED_APP_UNCHANGED=YES")
 if __name__=="__main__":
