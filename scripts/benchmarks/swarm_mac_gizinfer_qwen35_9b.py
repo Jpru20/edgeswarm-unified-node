@@ -4,6 +4,7 @@
 Usage: python3 -I swarm_mac_gizinfer_qwen35_9b.py [--extended] ~/swarm-gizbench-v1.XXXX
        python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-kv PATH_TO_EXTENDED_RUN
        python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-stream PATH_TO_KV_RUN
+       python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-top-k PATH_TO_STREAM_RUN
 The default 2K smoke test can fetch pinned text assets. The optional 8K run
 and the diagnostic replay use only verified local assets. All inputs are synthetic.
 """
@@ -240,13 +241,15 @@ def case(idx):
             'Output the 20 names only, one per line. No numbering or commentary.\n'%idx+
             '\n'.join(lines)),labels
 
-def measure(port,alias,idx,task=None,capture=False,stream=True,trace=None):
+def measure(port,alias,idx,task=None,capture=False,stream=True,trace=None,top_one=False):
     prompt,expected = task if task else case(idx)
     body = dict(model=alias,messages=[{'role':'user','content':prompt}],temperature=0,
                 reasoning_effort='off',chat_template_kwargs={'enable_thinking':False},
                 max_tokens=128,stream=stream)
     if stream:
         body['stream_options']={'include_usage':True}
+    if top_one:
+        body['top_k']=1
     req = json.dumps(body)
     conn = http.client.HTTPConnection(HOST,port,timeout=240 if task else 120)
     reasoning = False
@@ -256,7 +259,7 @@ def measure(port,alias,idx,task=None,capture=False,stream=True,trace=None):
         start = CLOCK()
         conn.request('POST','/v1/chat/completions',req,{'Content-Type':'application/json'})
         r = conn.getresponse()
-        check(r.status==200,'CHAT_HTTP_'+str(r.status))
+        check(r.status==200,('TOP_K_HTTP_' if top_one else 'CHAT_HTTP_')+str(r.status))
         for _ in range(1024 if stream else 1):
             line = r.readline(65537) if stream else r.read(1048577)
             now = CLOCK()
@@ -319,20 +322,22 @@ def measure(port,alias,idx,task=None,capture=False,stream=True,trace=None):
                       stream=stream)
         if trace:
             result.update(response_file=trace.name,response_sha256=hashlib.sha256(raw).hexdigest())
+            request_options={k:v for k,v in body.items() if k not in ('model','messages')}
+            result['request_options']=request_options
             if stream:
                 marker=re.search(br'(?m)^data:[ \t]*\[DONE\][ \t]*\r?$',raw)
                 result['bytes_after_done']=len(raw[marker.end():].strip()) if marker else None
     return result
 
 
-def trial(port,alias,p,start,work,idx,task=None,capture=False,stream=True,trace=None):
+def trial(port,alias,p,start,work,idx,task=None,capture=False,stream=True,trace=None,top_one=False):
     # The main thread retains process ownership and checks the provider during a stream.
     phase='WARMUP' if idx==0 else 'CASE'+str(idx)
     vm_sample(p.pid,phase,start,work)
     check(p.poll() is None and listener(port,p.pid),'LOST_TEST_SERVER')
     answers=queue.Queue()
     def worker():
-        try: answers.put(measure(port,alias,idx,task,capture,stream,trace))
+        try: answers.put(measure(port,alias,idx,task,capture,stream,trace,top_one))
         except Exception as e: answers.put(e)
     t=threading.Thread(target=worker,daemon=True)
     t.start()
@@ -394,19 +399,24 @@ def shipment_case(n):
               %tuple(ids[i] for i in targets))
     return 'Shipping manifest:\n'+'\n'.join(records)+'\n\n'+question,[routes[i] for i in targets]
 
-def paired_trials(args,work,ref,report,save):
+def paired_trials(args,work,ref,report,save,comparison):
     """Alternate the order within each pair. The sole slot handles one request at a time."""
     traces=work/'responses'
     traces.mkdir()
     pairs=report['pairs']=[]
     misses=0
-    say('STREAM_PAIRS='+str(len(ref['sustained'])))
+    sampling=comparison=='top_k'
+    labels=('baseline','top1') if sampling else ('sse','json')
+    report['comparison']=comparison
+    say(comparison.upper()+'_PAIRS='+str(len(ref['sustained'])))
+    if sampling:
+        say('JSON_ONLY TEMPERATURE=0 BASELINE=top_k_omitted TOP1=top_k_1')
     for i,base in enumerate(ref['sustained'],1):
         pair={}
-        for stream in ((True,False) if i%2 else (False,True)):
-            label='sse' if stream else 'json'
-            trace=traces/('%03d.%s'%(i,label))
-            row=trial(*args,base['case'],capture=True,stream=stream,trace=trace)
+        for label in (labels if i%2 else labels[::-1]):
+            trace=traces/('%03d.%s'%(i,label)+('.json' if sampling else ''))
+            row=trial(*args,base['case'],capture=True,stream=label=='sse',trace=trace,
+                      top_one=label=='top1')
             pair[label]=row
             check(row['prompt_sha256']==base['prompt_sha256'],'PAIRED_PROMPT_CHANGED')
             if row['prompt_tokens'] is not None:
@@ -418,6 +428,9 @@ def paired_trials(args,work,ref,report,save):
                         'TOKENS='+str(row['output_tokens']),'END='+row['end'],
                         'LAST_OMITTED='+(row['expected'][-1] if row['missing_last'] else 'unconfirmed'),
                         'AFTER_DONE_BYTES='+str(row.get('bytes_after_done','n/a')))
+        if sampling:
+            check(pair['top1']['request_options']==dict(pair['baseline']['request_options'],top_k=1),
+                  'SAMPLING_REQUEST_MISMATCH')
         pairs.append(pair)
         save()
         if i%5==0:
@@ -427,15 +440,23 @@ def paired_trials(args,work,ref,report,save):
     save()
     check(report['backend']=='METAL_READY','METAL_EXECUTION_UNCONFIRMED')
     say('MATCHING_PROMPTS=YES','LONG_EXACT=%d/3'%sum(r['exact_lines'] for r in report['prompts']))
-    for label in ('sse','json'):
+    for label in labels:
         rows=[pair[label] for pair in pairs]
+        variants=[len({''.join(r['content_chunks']).strip() for r in rows if r['case']==c})
+                  for c in (1,2,3)]
         say(label.upper(),'EXACT=%d/%d'%(sum(r['exact_lines'] for r in rows),len(rows)),
             'LAST_OMITTED='+str(sum(r['missing_last'] and r['end']=='stop' for r in rows)),
+            'DISTINCT_OUTPUTS_PER_CASE='+str(variants),
             'USAGE_MISSING='+str(sum(r['prompt_tokens'] is None for r in rows)),
             'MEDIAN_TOTAL_MS='+str(statistics.median(r['total_ms'] for r in rows)),
             'MISS_PAIRS='+str([i for i,r in enumerate(rows,1) if not r['exact_lines']][:16]))
-    say('BOTH_MISSED='+str(sum(not pair['sse']['exact_lines'] and not pair['json']['exact_lines']
-                               for pair in pairs)),'STREAM_COMPARISON_COMPLETE=YES')
+    say('BOTH_MISSED='+str(sum(all(not r['exact_lines'] for r in pair.values())
+                               for pair in pairs)),comparison.upper()+'_COMPARISON_COMPLETE=YES')
+    if sampling:
+        say('TOP1_ONLY_CORRECT='+str(sum(p['top1']['exact_lines'] and not p['baseline']['exact_lines']
+                                         for p in pairs)),
+            'BASELINE_ONLY_CORRECT='+str(sum(p['baseline']['exact_lines'] and not p['top1']['exact_lines']
+                                             for p in pairs)))
     check(all(r['exact_lines'] for r in report['prompts']),'MANIFEST_OUTPUT_MISMATCH')
     check(misses==0,'PAIRED_OUTPUT_MISMATCH')
     report['passed']=True
@@ -485,7 +506,7 @@ def extended_run(work,env,giz,model,kv=KV,replay=None,paired=False):
             if replay is not None:
                 check(tokens==replay['prompts'][i-1]['prompt_tokens'],'REPLAY_MANIFEST_TOKENS_CHANGED')
         if paired:
-            paired_trials(args,work,replay,report,save)
+            paired_trials(args,work,replay,report,save,paired)
             return
         rows=report['sustained']
         count=len(replay['sustained']) if replay is not None else None
@@ -538,7 +559,7 @@ def extended_run(work,env,giz,model,kv=KV,replay=None,paired=False):
     report['passed']=True
     save()
 
-def load_replay(prior,stage=None):
+def load_replay(prior,stage=None,from_pairs=False):
     check(prior.name.startswith('qwen35-9b-run.') and prior.is_dir() and not prior.is_symlink(),
           'CHECK_PREVIOUS_RUN')
     if stage is not None:
@@ -553,12 +574,56 @@ def load_replay(prior,stage=None):
                   version=VERSION,context=LONG_CONTEXT,slots=1,kv=stage or KV,prefill_rows=ROWS,
                   backend='METAL_READY',reported_capacity=LONG_CONTEXT)
     check(all(ref.get(k)==v for k,v in settings.items()),'PREVIOUS_RUN_SETTINGS_MISMATCH')
+    if from_pairs:
+        pairs=ref.get('pairs',[])
+        check(6<=len(pairs)<=128 and all(set(p)=={'sse','json'} for p in pairs),
+              'EXPECTED_STREAM_PAIR_RUN')
+        ref['sustained']=[p['json'] for p in pairs]
     prompts,rows=ref['prompts'],ref['sustained']
     check(len(prompts)==3 and all(type(r['orders']) is int and 3<=r['orders']<=1000 for r in prompts)
           and 6<=len(rows)<=128 and all(type(r['case']) is int and r['case']==i%3+1
           for i,r in enumerate(rows)),'INVALID_REPLAY_SEQUENCE')
     check(all(type(r['prompt_tokens']) is int and 0<r['prompt_tokens']<=LONG_CONTEXT-128
               for r in prompts+rows),'PREVIOUS_USAGE_MISSING')
+    return ref
+
+def audit_responses(prior):
+    """Reconstruct the synthetic answers from saved HTTP bodies before any inference."""
+    ref=load_replay(prior,from_pairs=True)
+    folder=prior/'responses'
+    check(folder.is_dir() and not folder.is_symlink(),'CHECK_RESPONSE_DIRECTORY')
+    for label in ('sse','json'):
+        omissions=exact=0
+        for i,pair in enumerate(ref['pairs'],1):
+            row=pair[label]
+            where='_%s_%d'%(label.upper(),i)
+            path=folder/('%03d.%s'%(i,label))
+            check(not path.is_symlink() and path.is_file() and path.stat().st_size<=1048576,
+                  'MISSING_RESPONSE'+where)
+            raw=path.read_bytes()
+            check(hashlib.sha256(raw).hexdigest()==row['response_sha256'],'TRACE_DIGEST'+where)
+            if label=='json':
+                choice=json.loads(raw)['choices'][0]
+                text=choice['message']['content']
+                finish=choice['finish_reason']
+            else:
+                # Parse the full recording independently of the live line reader.
+                data=[line[5:].strip() for line in raw.splitlines() if line.startswith(b'data:')]
+                check(data and data[-1]==b'[DONE]' and raw.rstrip().endswith(b'[DONE]')
+                      and data.count(b'[DONE]')==1,'STREAM_BOUNDARY'+where)
+                choices=[c for item in data[:-1] for c in (json.loads(item).get('choices') or [])]
+                text=''.join((c.get('delta') or {}).get('content') or '' for c in choices)
+                finish=next((c['finish_reason'] for c in reversed(choices) if c.get('finish_reason')),None)
+            prompt,expected=case((i-1)%3+1)
+            check(row['expected']==expected and row['prompt_sha256']==hashlib.sha256(prompt.encode()).hexdigest(),
+                  'REFERENCE_PROMPT_CHANGED'+where)
+            ok=text.strip().splitlines()==expected and finish=='stop'
+            check(text==''.join(row['content_chunks']) and finish==row['finish_reason']
+                  and ok==row['exact_lines'],'CAPTURE_DISAGREES'+where)
+            exact+=ok
+            omissions+=text.split()==expected[:-1] and finish=='stop'
+        say('RAW_'+label.upper()+'_VERIFIED='+str(len(ref['pairs'])),
+            'EXACT='+str(exact),'LAST_OMITTED='+str(omissions))
     return ref
 
 def audit_kv(prior):
@@ -731,7 +796,7 @@ def bench(lab,extended=False,replay=None,paired=False):
         model=assets(lab,work,cached_only=long_run)
         if paired:
             headroom(WEIGHT_BYTES)
-            extended_run(work,env,giz,model,KV,replay,paired=True)
+            extended_run(work,env,giz,model,KV,replay,paired=paired)
             return
         if replay is not None:
             compare_kv(work,env,giz,model,replay)
@@ -761,11 +826,14 @@ def main():
                        help='Replay the saved order and prompt sizes at KV4 and KV16')
     modes.add_argument('--compare-stream',type=Path,metavar='KV_RUN',
                        help='Audit saved KV comparisons and compare streaming with JSON at KV4')
+    modes.add_argument('--compare-top-k',type=Path,metavar='STREAM_RUN',
+                       help='Audit response bodies and compare JSON at temperature zero with and without top_k=1')
     parser.add_argument('lab',nargs='?',type=Path)
     opts=parser.parse_args()
-    if opts.compare_kv is not None or opts.compare_stream is not None:
+    source=opts.compare_kv or opts.compare_stream or opts.compare_top_k
+    if source is not None:
         check(opts.lab is None,'SPECIFY_ONLY_PREVIOUS_RUN')
-        prior=(opts.compare_kv or opts.compare_stream).expanduser().absolute()
+        prior=source.expanduser().absolute()
         lab=prior.parent
     elif opts.lab is None:
         labs=[d for d in HOME.glob('swarm-gizbench-v1.*') if (d/'.giz/bin/giz').is_file()]
@@ -779,8 +847,10 @@ def main():
     with (lab/'.qwen35-9b.lock').open('a') as lock:
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: raise Stop('BENCH_ALREADY_RUNNING')
-        if opts.compare_stream is not None:
-            bench(lab,replay=audit_kv(prior),paired=True)
+        if opts.compare_top_k is not None:
+            bench(lab,replay=audit_responses(prior),paired='top_k')
+        elif opts.compare_stream is not None:
+            bench(lab,replay=audit_kv(prior),paired='stream')
         else:
             bench(lab,opts.extended,load_replay(prior) if opts.compare_kv is not None else None)
 
