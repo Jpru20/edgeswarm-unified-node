@@ -3,6 +3,7 @@
 
 Usage: python3 -I swarm_mac_gizinfer_qwen35_9b.py [--extended] ~/swarm-gizbench-v1.XXXX
        python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-kv PATH_TO_EXTENDED_RUN
+       python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-stream PATH_TO_KV_RUN
 The default 2K smoke test can fetch pinned text assets. The optional 8K run
 and the diagnostic replay use only verified local assets. All inputs are synthetic.
 """
@@ -239,35 +240,46 @@ def case(idx):
             'Output the 20 names only, one per line. No numbering or commentary.\n'%idx+
             '\n'.join(lines)),labels
 
-def measure(port,alias,idx,task=None,capture=False):
+def measure(port,alias,idx,task=None,capture=False,stream=True,trace=None):
     prompt,expected = task if task else case(idx)
     body = dict(model=alias,messages=[{'role':'user','content':prompt}],temperature=0,
                 reasoning_effort='off',chat_template_kwargs={'enable_thinking':False},
-                max_tokens=128,stream=True,stream_options={'include_usage':True})
+                max_tokens=128,stream=stream)
+    if stream:
+        body['stream_options']={'include_usage':True}
     req = json.dumps(body)
     conn = http.client.HTTPConnection(HOST,port,timeout=240 if task else 120)
     reasoning = False
+    raw=bytearray()
     parts, usage, finish, first, last, done = [],{},None,None,None,False
     try:
         start = CLOCK()
         conn.request('POST','/v1/chat/completions',req,{'Content-Type':'application/json'})
         r = conn.getresponse()
         check(r.status==200,'CHAT_HTTP_'+str(r.status))
-        for _ in range(1024):
-            line = r.readline(65537)
+        for _ in range(1024 if stream else 1):
+            line = r.readline(65537) if stream else r.read(1048577)
             now = CLOCK()
+            if trace:
+                check(len(raw)+len(line)<=1048576,'CHAT_RESPONSE_TOO_LARGE')
+                raw.extend(line)
             check(now-start<(270 if task else 150), 'CHAT_TIMEOUT')
             if not line: break
-            if not line.startswith(b'data:'): continue
-            data = line[5:].strip()
-            if data==b'[DONE]':
+            if stream:
+                if not line.startswith(b'data:'): continue
+                data = line[5:].strip()
+                if data==b'[DONE]':
+                    done=True
+                    break
+                chunk = json.loads(data)
+            else:
+                check(line.lstrip().startswith(b'{'),'EXPECTED_NONSTREAM_JSON')
+                chunk=json.loads(line)
                 done=True
-                break
-            chunk = json.loads(data)
             if chunk.get('usage'): usage = chunk['usage']
             for row in chunk.get('choices') or []:
                 finish = row.get('finish_reason') or finish
-                delta = row.get('delta') or {}
+                delta = row.get('delta' if stream else 'message') or {}
                 if delta.get('reasoning') or delta.get('reasoning_content'): reasoning=True
                 content = delta.get('content') or ''
                 if content:
@@ -275,16 +287,25 @@ def measure(port,alias,idx,task=None,capture=False):
                     last = now
                     parts.append(content)
         elapsed = CLOCK()-start
-    finally: conn.close()
-    check(done and first is not None, 'INCOMPLETE_STREAM')
+        if trace and stream and done:
+            # Keep the event delimiter and any unexpected bytes after [DONE].
+            # They are diagnostic evidence only and never repair an answer.
+            raw.extend(r.read(1048577-len(raw)))
+            check(len(raw)<=1048576,'CHAT_RESPONSE_TOO_LARGE')
+    finally:
+        conn.close()
+        if trace:
+            trace.write_bytes(raw)
+    check(done and first is not None, 'INCOMPLETE_STREAM' if stream else 'INCOMPLETE_JSON')
     answer = ''.join(parts).strip()
     words = answer.split()
     check(not reasoning and '<think>' not in answer, 'UNEXPECTED_REASONING')
     n = usage.get('completion_tokens')
     count = n if type(n) is int and 0<n<=128 else None
-    speed = (count-1)/(last-first) if count and count>1 and last>first else None
+    speed = (count-1)/(last-first) if stream and count and count>1 and last>first else None
     result=dict(case=idx, correct=words==expected and finish=='stop',
-                exact_lines=answer.splitlines()==expected and finish=='stop', ttft_ms=round((first-start)*1000,1),
+                exact_lines=answer.splitlines()==expected and finish=='stop',
+                ttft_ms=round((first-start)*1000,1) if stream else None,
                 total_ms=round(elapsed*1000,1), prompt_tokens=usage.get('prompt_tokens'),
                 output_tokens=count, decode_tps=round(speed,2) if speed else None,
                 end='stop' if finish=='stop' else 'other',words=len(words),
@@ -294,18 +315,24 @@ def measure(port,alias,idx,task=None,capture=False):
         # Preserve the unmodified synthetic response, including line endings.
         result.update(content_chunks=parts,finish_reason=finish,expected=expected,
                       prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
-                      missing_last=words==expected[:-1],stream_done=done)
+                      missing_last=words==expected[:-1],stream_done=done if stream else None,
+                      stream=stream)
+        if trace:
+            result.update(response_file=trace.name,response_sha256=hashlib.sha256(raw).hexdigest())
+            if stream:
+                marker=re.search(br'(?m)^data:[ \t]*\[DONE\][ \t]*\r?$',raw)
+                result['bytes_after_done']=len(raw[marker.end():].strip()) if marker else None
     return result
 
 
-def trial(port,alias,p,start,work,idx,task=None,capture=False):
+def trial(port,alias,p,start,work,idx,task=None,capture=False,stream=True,trace=None):
     # The main thread retains process ownership and checks the provider during a stream.
     phase='WARMUP' if idx==0 else 'CASE'+str(idx)
     vm_sample(p.pid,phase,start,work)
     check(p.poll() is None and listener(port,p.pid),'LOST_TEST_SERVER')
     answers=queue.Queue()
     def worker():
-        try: answers.put(measure(port,alias,idx,task,capture))
+        try: answers.put(measure(port,alias,idx,task,capture,stream,trace))
         except Exception as e: answers.put(e)
     t=threading.Thread(target=worker,daemon=True)
     t.start()
@@ -367,7 +394,54 @@ def shipment_case(n):
               %tuple(ids[i] for i in targets))
     return 'Shipping manifest:\n'+'\n'.join(records)+'\n\n'+question,[routes[i] for i in targets]
 
-def extended_run(work,env,giz,model,kv=KV,replay=None):
+def paired_trials(args,work,ref,report,save):
+    """Alternate the order within each pair. The sole slot handles one request at a time."""
+    traces=work/'responses'
+    traces.mkdir()
+    pairs=report['pairs']=[]
+    misses=0
+    say('STREAM_PAIRS='+str(len(ref['sustained'])))
+    for i,base in enumerate(ref['sustained'],1):
+        pair={}
+        for stream in ((True,False) if i%2 else (False,True)):
+            label='sse' if stream else 'json'
+            trace=traces/('%03d.%s'%(i,label))
+            row=trial(*args,base['case'],capture=True,stream=stream,trace=trace)
+            pair[label]=row
+            check(row['prompt_sha256']==base['prompt_sha256'],'PAIRED_PROMPT_CHANGED')
+            if row['prompt_tokens'] is not None:
+                check(row['prompt_tokens']==base['prompt_tokens'],'PAIRED_INPUT_COUNT_CHANGED')
+            if not row['exact_lines']:
+                misses+=1
+                if misses<=10:
+                    say('PAIR='+str(i),label,'CASE='+str(row['case']),'WORDS='+str(row['words']),
+                        'TOKENS='+str(row['output_tokens']),'END='+row['end'],
+                        'LAST_OMITTED='+(row['expected'][-1] if row['missing_last'] else 'unconfirmed'),
+                        'AFTER_DONE_BYTES='+str(row.get('bytes_after_done','n/a')))
+        pairs.append(pair)
+        save()
+        if i%5==0:
+            say('PAIRS_DONE='+str(i),'MISSES='+str(misses))
+    vm_sample(args[2].pid,'END',args[3],work)
+    report['backend']=metal_status(work,args[1],args[0])
+    save()
+    check(report['backend']=='METAL_READY','METAL_EXECUTION_UNCONFIRMED')
+    say('MATCHING_PROMPTS=YES','LONG_EXACT=%d/3'%sum(r['exact_lines'] for r in report['prompts']))
+    for label in ('sse','json'):
+        rows=[pair[label] for pair in pairs]
+        say(label.upper(),'EXACT=%d/%d'%(sum(r['exact_lines'] for r in rows),len(rows)),
+            'LAST_OMITTED='+str(sum(r['missing_last'] and r['end']=='stop' for r in rows)),
+            'USAGE_MISSING='+str(sum(r['prompt_tokens'] is None for r in rows)),
+            'MEDIAN_TOTAL_MS='+str(statistics.median(r['total_ms'] for r in rows)),
+            'MISS_PAIRS='+str([i for i,r in enumerate(rows,1) if not r['exact_lines']][:16]))
+    say('BOTH_MISSED='+str(sum(not pair['sse']['exact_lines'] and not pair['json']['exact_lines']
+                               for pair in pairs)),'STREAM_COMPARISON_COMPLETE=YES')
+    check(all(r['exact_lines'] for r in report['prompts']),'MANIFEST_OUTPUT_MISMATCH')
+    check(misses==0,'PAIRED_OUTPUT_MISMATCH')
+    report['passed']=True
+    save()
+
+def extended_run(work,env,giz,model,kv=KV,replay=None,paired=False):
     report=dict(model=MODEL,revision=REVISION,sha256=FILES['model.safetensors'],
                 version=VERSION,context=LONG_CONTEXT,slots=1,kv=kv,prefill_rows=ROWS,
                 prompts=[],sustained=[],passed=False,diagnostic=replay is not None)
@@ -410,6 +484,9 @@ def extended_run(work,env,giz,model,kv=KV,replay=None):
             check(type(tokens) is int and minimum<=tokens<=LONG_CONTEXT-128,'PROMPT_SIZE_UNVERIFIED')
             if replay is not None:
                 check(tokens==replay['prompts'][i-1]['prompt_tokens'],'REPLAY_MANIFEST_TOKENS_CHANGED')
+        if paired:
+            paired_trials(args,work,replay,report,save)
+            return
         rows=report['sustained']
         count=len(replay['sustained']) if replay is not None else None
         say('REPLAY_REQUESTS='+str(count) if count else 'CONTINUOUS_TEST_SECONDS='+str(SUSTAIN_SECONDS))
@@ -461,14 +538,19 @@ def extended_run(work,env,giz,model,kv=KV,replay=None):
     report['passed']=True
     save()
 
-def load_replay(prior):
+def load_replay(prior,stage=None):
+    check(prior.name.startswith('qwen35-9b-run.') and prior.is_dir() and not prior.is_symlink(),
+          'CHECK_PREVIOUS_RUN')
+    if stage is not None:
+        check(stage in (4,16),'INVALID_KV_STAGE')
+        prior=prior/('kv'+str(stage))
     path=prior/'metrics.json'
-    check(prior.name.startswith('qwen35-9b-run.') and prior.is_dir() and not prior.is_symlink()
+    check(prior.is_dir() and not prior.is_symlink()
           and path.is_file() and not path.is_symlink() and path.stat().st_size<2**20,
           'CHECK_PREVIOUS_RUN')
     ref=json.loads(path.read_text())
     settings=dict(model=MODEL,revision=REVISION,sha256=FILES['model.safetensors'],
-                  version=VERSION,context=LONG_CONTEXT,slots=1,kv=KV,prefill_rows=ROWS,
+                  version=VERSION,context=LONG_CONTEXT,slots=1,kv=stage or KV,prefill_rows=ROWS,
                   backend='METAL_READY',reported_capacity=LONG_CONTEXT)
     check(all(ref.get(k)==v for k,v in settings.items()),'PREVIOUS_RUN_SETTINGS_MISMATCH')
     prompts,rows=ref['prompts'],ref['sustained']
@@ -478,6 +560,43 @@ def load_replay(prior):
     check(all(type(r['prompt_tokens']) is int and 0<r['prompt_tokens']<=LONG_CONTEXT-128
               for r in prompts+rows),'PREVIOUS_USAGE_MISSING')
     return ref
+
+def audit_kv(prior):
+    """Report server counts only when the full request sequence lines up."""
+    refs=[]
+    for kv in (4,16):
+        ref=load_replay(prior,kv)
+        refs.append(ref)
+        stage=prior/('kv'+str(kv))
+        rows=ref['sustained']
+        log=stage/'giz.log'
+        events=[]
+        if log.is_file() and not log.is_symlink() and log.stat().st_size<16*2**20:
+            events=re.findall(r'(?im)^[ \t]*request (\d+): prompt (\d+) tokens[^\n]*?, '
+                              r'(\d+) tokens, (\w+),',server_log(stage))
+        all_rows=[ref['warmup']]+ref['prompts']+rows
+        aligned=len(events)==len(all_rows) and all(int(e[0])==n and int(e[1])==r['prompt_tokens']
+                 for n,(e,r) in enumerate(zip(events,all_rows),1))
+        say('SAVED_KV='+str(kv),'LOG_ALIGNED='+str(aligned))
+        for i,r in enumerate(rows,1):
+            prompt,expected=case(r['case'])
+            check(r['prompt_sha256']==hashlib.sha256(prompt.encode()).hexdigest()
+                  and r['expected']==expected,'REFERENCE_PROMPT_CHANGED')
+            text=''.join(r['content_chunks']).strip()
+            check((text.splitlines()==expected and r['finish_reason']=='stop')==r['exact_lines'],
+                  'SAVED_SCORING_INCONSISTENT')
+            if r['exact_lines']: continue
+            good=[x['output_tokens'] for x in rows if x['prompt_sha256']==r['prompt_sha256']
+                  and x['exact_lines'] and x['output_tokens'] is not None]
+            e=events[i+3] if aligned else None
+            say('MISS='+str(i),'LAST_OMITTED='+str(text.split()==expected[:-1]),
+                'DONE='+str(r['stream_done']),'USAGE='+str(r['output_tokens']),
+                'SERVER='+('/'.join(e[2:]) if e else 'unknown'),
+                'EXACT_TOKENS='+str(sorted(set(good))))
+    def hashes(ref):
+        return [r['prompt_sha256'] for r in [ref['warmup']]+ref['prompts']+ref['sustained']]
+    check(hashes(refs[0])==hashes(refs[1]),'PREVIOUS_RUN_PROMPTS_DIFFER')
+    return refs[0]
 
 def compare_kv(work,env,giz,model,ref):
     reports=[]
@@ -584,7 +703,7 @@ def assets(lab,work,cached_only=False):
     say('TEXT_ASSETS_SHA256=PASS')
     return model
 
-def bench(lab,extended=False,replay=None):
+def bench(lab,extended=False,replay=None,paired=False):
     root=lab/'.giz'
     giz=root/'bin/giz'
     check(giz.is_file() and os.access(giz,os.X_OK) and root.resolve() in giz.resolve().parents
@@ -607,8 +726,13 @@ def bench(lab,extended=False,replay=None):
             devices,re.I),'METAL_UNAVAILABLE')
         long_run=extended or replay is not None
         say('GIZ_VERSION='+VERSION,'CTX='+str(LONG_CONTEXT if long_run else 2048),
-            'SLOTS=1 DRAFTS=0 KV='+('4,16' if replay is not None else str(KV)),'ROWS='+str(ROWS))
+            'SLOTS=1 DRAFTS=0 KV='+('4,16' if replay is not None and not paired else str(KV)),
+            'ROWS='+str(ROWS))
         model=assets(lab,work,cached_only=long_run)
+        if paired:
+            headroom(WEIGHT_BYTES)
+            extended_run(work,env,giz,model,KV,replay,paired=True)
+            return
         if replay is not None:
             compare_kv(work,env,giz,model,replay)
             return
@@ -635,11 +759,13 @@ def main():
     modes.add_argument('--extended',action='store_true',help='Use cached assets and run 8K tests')
     modes.add_argument('--compare-kv',type=Path,metavar='PREVIOUS_RUN',
                        help='Replay the saved order and prompt sizes at KV4 and KV16')
+    modes.add_argument('--compare-stream',type=Path,metavar='KV_RUN',
+                       help='Audit saved KV comparisons and compare streaming with JSON at KV4')
     parser.add_argument('lab',nargs='?',type=Path)
     opts=parser.parse_args()
-    if opts.compare_kv is not None:
+    if opts.compare_kv is not None or opts.compare_stream is not None:
         check(opts.lab is None,'SPECIFY_ONLY_PREVIOUS_RUN')
-        prior=opts.compare_kv.expanduser().absolute()
+        prior=(opts.compare_kv or opts.compare_stream).expanduser().absolute()
         lab=prior.parent
     elif opts.lab is None:
         labs=[d for d in HOME.glob('swarm-gizbench-v1.*') if (d/'.giz/bin/giz').is_file()]
@@ -653,7 +779,10 @@ def main():
     with (lab/'.qwen35-9b.lock').open('a') as lock:
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: raise Stop('BENCH_ALREADY_RUNNING')
-        bench(lab,opts.extended,load_replay(prior) if opts.compare_kv is not None else None)
+        if opts.compare_stream is not None:
+            bench(lab,replay=audit_kv(prior),paired=True)
+        else:
+            bench(lab,opts.extended,load_replay(prior) if opts.compare_kv is not None else None)
 
 if __name__=='__main__':
     def interrupted(*args): raise KeyboardInterrupt
