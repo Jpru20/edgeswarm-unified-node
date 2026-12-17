@@ -1360,13 +1360,30 @@ def read_qwen_workloads(prior):
     say('QWEN_SAVED_RESPONSES_VERIFIED=60/60 PROMPTS_ORDER_AND_GRADES=PASS')
     return ref
 
+def gemma_metal_evidence(data):
+    # A model buffer on an Apple GPU or an actual GPU layer count with
+    # a Metal device marker. Neither a device listing nor a flag is enough.
+    if re.search(r'fall(?:ing)? back to cpu|cpu[- ]only (mode|inference)|'
+                 r'metal (?:is )?(?:unavailable|disabled|not supported)',data,re.I):
+        raise Stop('LLAMA_CPU_FALLBACK')
+    counts=re.findall(r'\boffloaded\s+(\d+)\s*/\s*(\d+)\s+layers?\s+to\s+(?:the\s+)?GPU\b',data,re.I)
+    if counts and int(counts[-1][0])==0: raise Stop('LLAMA_ZERO_GPU_LAYERS')
+    active=bool(re.search(r'\b(?:MTL\d+|Metal)(?:\b|[_0-9])|ggml_metal',data,re.I))
+    buffers=re.findall(r'\b((?:MTL\d+|Metal\d*)(?:_\w+)?)\s+model buffer size\s*=\s*'
+                       r'(\d+(?:\.\d+)?)\s+([KMG]i?B)\b',data,re.I)
+    positive=[(dev,n,unit) for dev,n,unit in buffers if float(n)>0]
+    offload=bool(counts and active and 0<int(counts[-1][0])<=int(counts[-1][1]))
+    if not (positive or offload):
+        say('LLAMA_DEVICE_MARKER='+str(active),'GPU_LAYER_REPORT='+str(bool(counts)),
+            'METAL_MODEL_BUFFER=False')
+        raise Stop('LLAMA_METAL_OFFLOAD_UNCONFIRMED')
+    return dict(gpu_layers='/'.join(counts[-1]) if offload else None,
+                model_buffer=' '.join(positive[-1]) if positive else None)
+
 def gemma_ready(work,port):
     data=(work/'llama.log').read_text(errors='replace')
-    check('metal' in data.lower() and re.search(
-        r'offloaded [1-9]\d*/\d+ layers to GPU|Metal\S*\s+model buffer size\s*=\s*[1-9]',data,re.I)
-        and not re.search(r'fall(?:ing)? back to cpu|cpu[- ]only (mode|inference)|'
-                          r'metal (?:is )?(?:unavailable|disabled|not supported)',data,re.I),
-        'LLAMA_METAL_OFFLOAD_UNCONFIRMED')
+    data=re.sub(r'\x1b\[[0-9;?]*[a-zA-Z]','',data)
+    evidence=gemma_metal_evidence(data)
     sizes=[int(x) for x in re.findall(r'\bn_ctx_(?:slot|per_seq)\s*=\s*(\d+)',data)]
     try:
         slots=local_json(port,'/slots')
@@ -1376,12 +1393,35 @@ def gemma_ready(work,port):
         check(len(slots)==1,'LLAMA_SLOT_MISMATCH')
         if type(slots[0].get('n_ctx')) is int: sizes.append(slots[0]['n_ctx'])
     check(sizes and all(n==LONG_CONTEXT for n in sizes),'LLAMA_CONTEXT_UNCONFIRMED')
+    return evidence
 
 @contextlib.contextmanager
 def gemma_server(work,model):
     env=dict(BASE,HOME=str(work),TMPDIR=str(work/'tmp'),LLAMA_OFFLINE='1')
     tool(work,env,'options',[LLAMA_PATH,'--help'],30)
     help_text=(work/'options.log').read_text(errors='replace')
+    # Query the installed binary's own flags. Retry startup only, never
+    # a warmup or any scored request. The two processes never overlap.
+    flags=set(re.findall(r'(?<![\w-])--?[\w-]+',help_text))
+    level=next((x for x in ('--verbosity','--log-verbosity','-lv') if x in flags),None)
+    verbose=next((x for x in ('--verbose','--log-verbose') if x in flags),None)
+    choices=[[level,'4'],[level,'5']] if level else [[verbose] if verbose else []]
+    for i,extra in enumerate(choices):
+        say('LLAMA_LOGGING='+' '.join(extra or ['default']))
+        with contextlib.ExitStack() as stack:
+            try:
+                session=stack.enter_context(gemma_process(work,model,env,help_text,extra))
+            except Stop as e:
+                if str(e)!='LLAMA_METAL_OFFLOAD_UNCONFIRMED' or i+1==len(choices):
+                    raise
+                (work/'llama.log').rename(work/'llama-first-start.log')
+                say('RETRY_STARTUP=MORE_LOG_DETAIL SCORED_REQUESTS=0')
+                continue
+            yield session
+            return
+
+@contextlib.contextmanager
+def gemma_process(work,model,env,help_text,extra):
     port=free_port()
     alias='bench'+secrets.token_hex(5)
     cmd=[LLAMA_PATH,'--model',model,'--alias',alias,'--host',HOST,'--port',str(port),
@@ -1389,7 +1429,9 @@ def gemma_server(work,model):
          '--cache-type-k','f16','--cache-type-v','f16','--ubatch-size',str(ROWS),'--jinja']
     if re.search(r'--reasoning(?:[ ,=]|$)',help_text,re.M): cmd+=['--reasoning','off']
     if '--cache-ram' in help_text: cmd+=['--cache-ram','0']
+    if '--no-cache-idle-slots' in help_text: cmd+=['--no-cache-idle-slots']
     if '--no-webui' in help_text: cmd+=['--no-webui']
+    cmd+=extra
     pressure(); idle()
     say('START=llama.cpp','PORT='+str(port),'CTX=8192 SLOTS=1 KV=f16 CACHE_PROMPT=false')
     start=CLOCK()
@@ -1409,8 +1451,11 @@ def gemma_server(work,model):
                 time.sleep(1)
             else: raise Stop('LLAMA_MODEL_LOAD_TIMEOUT')
             say('MODELS_READY_S=%.2f'%(CLOCK()-start))
-            gemma_ready(work,port)
-            yield port,alias,p,start
+            proof=gemma_ready(work,port)
+            proof['log_flags']=extra
+            say('LLAMA_METAL=CONFIRMED','GPU_LAYERS='+str(proof['gpu_layers']),
+                'MODEL_BUFFER='+str(proof['model_buffer']))
+            yield port,alias,p,start,proof
         finally:
             stop_group(p)
             say('LLAMA_TEST_PROCESS_GROUP_EXIT=PASS')
@@ -1491,7 +1536,8 @@ def compare_gemma(lab,prior):
         tmp.replace(work/'metrics.json')
     save()
     try:
-        with gemma_server(work,model) as (port,alias,p,start):
+        with gemma_server(work,model) as (port,alias,p,start,proof):
+            report['metal_evidence']=proof
             args=port,alias,p,start,work
             warm=trial(*args,0,task=dict(prompt=case(0)[0],gemma=True,warmup=True),
                        stream=False,trace=work/'warmup.json')
