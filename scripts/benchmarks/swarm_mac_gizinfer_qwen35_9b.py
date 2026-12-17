@@ -6,6 +6,7 @@ Usage: python3 -I swarm_mac_gizinfer_qwen35_9b.py [--extended] ~/swarm-gizbench-
        python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-stream PATH_TO_KV_RUN
        python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-top-k PATH_TO_STREAM_RUN
        python3 -I swarm_mac_gizinfer_qwen35_9b.py --workloads ~/swarm-gizbench-v1.XXXX
+       python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-rules ~/swarm-gizbench-v1.XXXX
 The default 2K smoke test can fetch pinned text assets. The optional 8K run
 and the diagnostic replay use only verified local assets. All inputs are synthetic.
 """
@@ -982,12 +983,250 @@ def business_summary(jobs,rows):
             say(lane.upper()+'_CORRECT_RECORDS=%d/%d'%(right,total))
     return summary
 
-def business_run(work,env,giz,model):
-    jobs=business_cases()
-    check(len(jobs)==len({j['id'] for j in jobs})==30,'WORKLOAD_FIXTURES')
+# New messages with independent reference facts and final answers. A matched
+# pair sees the same policy and source text. Only the requested output differs.
+def rule_cases():
+    definitions={
+        'support':(
+            'Route a ticket to access for login or permissions, billing for charges or invoices, '
+            'delivery for physical shipments or technical for service failures. Priority is urgent if '
+            'the whole team is currently locked out OR checkout is currently down for everyone. '
+            'Either condition alone is sufficient. All other tickets are normal.',
+            'queue (string), priority (string)',
+            'queue (string), team_locked (boolean), checkout_down (boolean). Both flags refer to '
+            'current, group-wide incidents only. Use false if not reported',
+            [
+             ('All our warehouse staff have lost portal access. Buyers can still pay. Please help.',
+              ['access',True,False],['access','urgent']),
+             ('Only my profile gets a sign-in error. My colleagues are working normally.',
+              ['access',False,False],['access','normal']),
+             ('Every buyer sees an error at the payment step right now, including guest checkout.',
+              ['technical',False,True],['technical','urgent']),
+             ('The login outage was resolved yesterday. Why were we billed twice this morning?',
+              ['billing',False,False],['billing','normal']),
+             ('Checkout stopped for all shoppers five minutes ago. Staff can log in and view orders.',
+              ['technical',False,True],['technical','urgent']),
+             ('Our entire team has been waiting on a missing box of labels. Nobody has received it.',
+              ['delivery',False,False],['delivery','normal']),
+             ('One buyer cannot finish checkout. Other purchases are completing normally.',
+              ['technical',False,False],['technical','normal']),
+             ('I reset the passwords yet none of us can get into the admin console. Our shop is open.',
+              ['access',True,False],['access','urgent'])]),
+        'feedback':(
+            'Consider product and service feedback together. Any explicit praise and any criticism '
+            'together mean mixed, regardless of severity. Praise alone is positive, criticism alone '
+            'negative and neither neutral. Exclude outside events from the evaluation. Renew is true '
+            'or false only for an explicit renewal decision. Use null if undecided or unstated.',
+            'sentiment (string), renew (boolean or null)',
+            'praise (boolean), criticism (boolean), renew (boolean or null)',
+            [
+             ('Our onboarding coach was excellent. The sync failures are unacceptable. We will not renew.',
+              [True,True,False],['mixed',False]),
+             ('We will renew in June. Where can I find the purchase order number?',
+              [False,False,True],['neutral',True]),
+             ('The alerts are useless and noisy. We have yet to decide about next year.',
+              [False,True,None],['negative',None]),
+             ('Great interface. We will not renew as our office is closing.',
+              [True,False,False],['positive',False]),
+             ('The first setup was frustrating. Now your help desk is wonderful. We will renew.',
+              [True,True,True],['mixed',True]),
+             ('We have not discussed renewal. Who handles our contract?',
+              [False,False,None],['neutral',None]),
+             ('The export feature saves us hours. Thank you!',
+              [True,False,None],['positive',None]),
+             ('The upload tool is unreliable. We will let the subscription lapse rather than renew.',
+              [False,True,False],['negative',False])]),
+        'sales':(
+            'Count one seat per user in the current inquiry, including exploratory estimates. '
+            'Exclude past purchases, optional expansions and unrelated headcounts. Use null for an '
+            'unknown count. Funding is approved only if explicitly confirmed. A request to stop '
+            'marketing always means suppress. Otherwise choose sales only with approved funding AND '
+            'a known current count of at least 40. Choose nurture in every other case.',
+            'action (string), seats (integer or null)',
+            'opt_out (boolean), funded (boolean), seats (integer or null)',
+            [
+             ('Our purchase is approved and funded for 39 seats. We might add 12 next year.',
+              [False,True,39],['nurture',39]),
+             ('Our budget is approved. Please quote the pilot. We have not picked a team size.',
+              [False,True,None],['nurture',None]),
+             ('Exploring for 240 users. Still waiting for finance to authorize the funds.',
+              [False,False,240],['nurture',240]),
+             ('We need exactly 40 licenses today. The budget has been approved.',
+              [False,True,40],['sales',40]),
+             ('Funding is approved for the current 70 seats. Please remove us from all marketing.',
+              [True,True,70],['suppress',70]),
+             ('Our last order was 15 seats. This quote is for 46 users and finance approved the full budget.',
+              [False,True,46],['sales',46]),
+             ('No more promotional emails. The plan we cancelled in March covered 90 people.',
+              [True,False,None],['suppress',None]),
+             ('We are considering a rollout for 125 staff. Our funding has been approved.',
+              [False,True,125],['sales',125])]),
+        'meeting':(
+            'Read the original assignment and its update. Only a field explicitly changed by the update '
+            'should change. Preserve all others. Names are first names. Dates use YYYY-MM-DD. '
+            'An unassigned owner or an absent deadline is JSON null.',
+            'owner (final name or null), due (final date or null)',
+            'initial_owner (name or null), initial_due (date or null), owner_update, due_update. '
+            'For each update use the new value, null for explicit removal, or the string "keep" for no change',
+            [
+             ('Ivy owns the readiness report, due 2026-03-19. Update: the deadline was withdrawn.',
+              ['Ivy','2026-03-19','keep',None],['Ivy',None]),
+             ('Max has the payroll checklist due 2026-04-03. Update: reassign it to Jin.',
+              ['Max','2026-04-03','Jin','keep'],['Jin','2026-04-03']),
+             ('No one owns the packing guide, due 2026-05-01. Update: Tess took it. Move it to 2026-05-09.',
+              [None,'2026-05-01','Tess','2026-05-09'],['Tess','2026-05-09']),
+             ('Uma will revise the brief, no date yet. Update: due 2026-08-03.',
+              ['Uma',None,'keep','2026-08-03'],['Uma','2026-08-03']),
+             ('Sol is updating maps by 2026-07-14. Update: Sol stepped down. No replacement assigned.',
+              ['Sol','2026-07-14',None,'keep'],[None,'2026-07-14']),
+             ('Mia has the inventory report, due 2026-09-10. Update: add a section on returns.',
+              ['Mia','2026-09-10','keep','keep'],['Mia','2026-09-10']),
+             ('Ari owns the manual due 2026-10-10. Update: Lou took over. There is no longer a deadline.',
+              ['Ari','2026-10-10','Lou',None],['Lou',None]),
+             ('Vic will book the room by 2026-11-24. Update: the deadline moves to 2026-12-01.',
+              ['Vic','2026-11-24','keep','2026-12-01'],['Vic','2026-12-01'])])}
+    jobs=[]
+    for lane,(policy,direct,fields,fixtures) in definitions.items():
+        for i,(source,facts,target) in enumerate(fixtures,1):
+            want=dict(zip(RULE_KEYS[lane][0],target))
+            raw=dict(zip(RULE_KEYS[lane][1],facts))
+            check(apply_rules(lane,raw)==want,'INCONSISTENT_REFERENCE_'+lane)
+            prompts={}
+            for mode,spec in [('direct',direct),('extract',fields)]:
+                prompts[mode]=(policy+'\nReturn only a JSON object with exactly these fields: '
+                               +spec+'.\nMessage:\n'+source)
+            jobs.append(dict(id=lane+str(i),lane=lane,prompts=prompts,want=want,facts=raw))
+    return jobs
+
+RULE_KEYS={
+    'support':(('queue','priority'),('queue','team_locked','checkout_down')),
+    'feedback':(('sentiment','renew'),('praise','criticism','renew')),
+    'sales':(('action','seats'),('opt_out','funded','seats')),
+    'meeting':(('owner','due'),('initial_owner','initial_due','owner_update','due_update'))}
+
+def apply_rules(lane,x):
+    if lane=='support':
+        return dict(queue=x['queue'],priority='urgent' if x['team_locked'] or x['checkout_down'] else 'normal')
+    if lane=='feedback':
+        label={(True,True):'mixed',(True,False):'positive',(False,True):'negative',(False,False):'neutral'}
+        return dict(sentiment=label[(x['praise'],x['criticism'])],renew=x['renew'])
+    if lane=='sales':
+        count=x['seats']
+        action='suppress' if x['opt_out'] else (
+            'sales' if x['funded'] and count is not None and count>=40 else 'nurture')
+        return dict(action=action,seats=count)
+    check(lane=='meeting','UNKNOWN_RULE_LANE')
+    return {k:x['initial_'+k] if x[k+'_update']=='keep' else x[k+'_update'] for k in ('owner','due')}
+
+def rule_grade(job,mode,row):
+    lane=job['lane']
+    def unique(pairs):
+        if len(dict(pairs))!=len(pairs): raise ValueError()
+        return dict(pairs)
+    def valid(k,v):
+        if k in ('team_locked','checkout_down','praise','criticism','opt_out','funded'): return type(v) is bool
+        if k=='renew': return v is None or type(v) is bool
+        if k=='seats': return v is None or (type(v) is int and v>=0)
+        if k in ('queue','priority','sentiment','action'): return isinstance(v,str)
+        if v is None: return True
+        if not isinstance(v,str) or not v.strip(): return False
+        if k.endswith('_update') and v=='keep': return True
+        if 'due' in k: return bool(re.fullmatch(r'\d{4}-\d{2}-\d{2}',v))
+        return v!='keep'
+    try:
+        if row['finish']!='stop' or row['reasoning']: raise ValueError()
+        data=json.loads(row['text'],object_pairs_hook=unique)
+        if not isinstance(data,dict) or set(data)!=set(RULE_KEYS[lane][mode=='extract']): raise ValueError()
+        if not all(valid(k,v) for k,v in data.items()): raise ValueError()
+    except (ValueError,TypeError,RecursionError):
+        return dict(ok=False,value=None,invalid=True,wrong=['output'],facts_wrong=None)
+    value=data if mode=='direct' else apply_rules(lane,data)
+    wrong=[k for k in job['want'] if job['want'][k]!=value[k]]
+    facts=[k for k in job['facts'] if job['facts'][k]!=data[k]] if mode=='extract' else None
+    return dict(ok=not wrong,value=value,invalid=False,wrong=wrong,facts_wrong=facts)
+
+def rule_trials(args,work,jobs,report,save):
+    # Alternate which mode is served first, and reverse it on the next pass.
+    rows=report['results']
+    for repeat in (1,2):
+        order=list(enumerate(jobs))
+        random.Random(3500+repeat).shuffle(order)
+        for i,(index,job) in enumerate(order,1):
+            modes=('direct','extract')
+            if (index+repeat)%2==0: modes=modes[::-1]
+            for mode in modes:
+                name='%s-%d-%s.json'%(job['id'],repeat,mode)
+                row=trial(*args,i,task={'prompt':job['prompts'][mode]},stream=False,
+                          trace=work/'responses'/name)
+                grade=rule_grade(job,mode,row)
+                row.update(id=job['id'],lane=job['lane'],mode=mode,repeat=repeat,response_file=name,grade=grade)
+                rows.append(row)
+                save()
+            if i%4==0: say('PASS_NO='+str(repeat),'PAIRS_DONE=%d/%d'%(i,len(order)))
+
+def rule_summary(jobs,rows):
+    results={}
+    for lane in RULE_KEYS:
+        print_lane=lane.upper()
+        ids=[j['id'] for j in jobs if j['lane']==lane]
+        by={(r['id'],r['repeat'],r['mode']):r for r in rows if r['lane']==lane}
+        keys=[(k,i) for k in ids for i in (1,2)]
+        stats=results[lane]={}
+        for mode in ('direct','extract'):
+            rr=[by[k,i,mode] for k,i in keys]
+            grades=[r['grade'] for r in rr]
+            total=len(rr)
+            s=stats[mode]=dict(right=sum(g['ok'] for g in grades),
+                both=sum(all(by[k,i,mode]['grade']['ok'] for i in (1,2)) for k in ids),
+                invalid=sum(g['invalid'] for g in grades),
+                median_ms=statistics.median(r['total_ms'] for r in rr),
+                field_correct={f:sum(not g['invalid'] and f not in g['wrong'] for g in grades)
+                               for f in RULE_KEYS[lane][0]},
+                failed=[k+'#'+str(i) for k,i in keys if not by[k,i,mode]['grade']['ok']])
+            detail=''
+            if mode=='extract':
+                s['facts_exact']=sum(g['facts_wrong']==[] for g in grades)
+                detail='FACTS_EXACT=%d/%d'%(s['facts_exact'],total)
+            say(print_lane,mode.upper(),'CORRECT=%d/%d'%(s['right'],total),
+                'BOTH_RUNS_CORRECT=%d/%d'%(s['both'],len(ids)),'INVALID='+str(s['invalid']),
+                'FIELDS='+str(s['field_correct']),'MEDIAN_MS='+str(s['median_ms']),detail)
+        pairs=[(by[k,i,'direct']['grade']['ok'],by[k,i,'extract']['grade']['ok']) for k,i in keys]
+        stats['direct_only']=pairs.count((True,False))
+        stats['rules_only']=pairs.count((False,True))
+        stats['both_failed']=pairs.count((False,False))
+        say(print_lane,'DIRECT_ONLY='+str(stats['direct_only']),'RULES_ONLY='+str(stats['rules_only']),
+            'BOTH_FAILED='+str(stats['both_failed']))
+    return results
+
+def rule_review(work,report):
+    jobs=report['cases']
+    rows=report['results']
+    check(len(rows)==len(jobs)*4,'INCOMPLETE_RULE_TEST')
+    report['summary']=rule_summary(jobs,rows)
+    notes=[]
+    shown=0
+    for j in jobs:
+        failed=[r for r in rows if r['id']==j['id'] and
+                (not r['grade']['ok'] or r['grade']['facts_wrong'])]
+        if not failed: continue
+        notes.extend([j['id'],j['prompts']['direct'].splitlines()[-1],'Expected '+json.dumps(j['want']),
+                      'Reference facts '+json.dumps(j['facts'])])
+        for r in failed:
+            g=r['grade']
+            notes.extend([r['mode']+' pass '+str(r['repeat']),r['text'],'Grade '+json.dumps(g),''])
+        if shown<10:
+            say('CHECK='+j['id'],','.join(r['mode']+str(r['repeat'])+'='+
+                '+'.join(r['grade']['wrong'] or ['facts_only']) for r in failed))
+            shown+=1
+    (work/'review.txt').write_text('\n'.join(notes)+'\n')
+    report['complete']=True
+
+def business_run(work,env,giz,model,rules=False):
+    jobs=rule_cases() if rules else business_cases()
+    check(len(jobs)==len({j['id'] for j in jobs})==(32 if rules else 30),'WORKLOAD_FIXTURES')
     traces=work/'responses'
     traces.mkdir()
-    report=dict(suite='swarm-local-workloads-v1',model=MODEL,revision=REVISION,version=VERSION,
+    report=dict(suite='swarm-local-rules-v1' if rules else 'swarm-local-workloads-v1',model=MODEL,revision=REVISION,version=VERSION,
                 context=LONG_CONTEXT,kv=KV,slots=1,temperature=0,max_tokens=512,
                 cases=jobs,results=[],complete=False,production_certified=False)
     def save():
@@ -995,7 +1234,8 @@ def business_run(work,env,giz,model):
         tmp.write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
         tmp.replace(work/'metrics.json')
     save()
-    say('WORKLOADS=6 DISTINCT_CASES=30 PASSES=2 REQUESTS=60 SYNTHETIC=YES')
+    if rules: say('RULES_TEST=YES WORKLOADS=4 DISTINCT_CASES=32 PASSES=2 REQUESTS=128 SYNTHETIC=YES')
+    else: say('WORKLOADS=6 DISTINCT_CASES=30 PASSES=2 REQUESTS=60 SYNTHETIC=YES')
     with server(work,env,giz,model,LONG_CONTEXT,KV) as (port,alias,p,start):
         args=(port,alias,p,start,work)
         warm=trial(*args,0,stream=False)
@@ -1004,24 +1244,33 @@ def business_run(work,env,giz,model):
         check(check_context(work,alias,port,LONG_CONTEXT)==LONG_CONTEXT,'WORKLOAD_CONTEXT_CHANGED')
         check(re.search(r'\bkv\s*=\s*(4|q4)\b',ready_line(work,alias,port),re.I),'SERVER_KV_UNCONFIRMED')
         say('GIZ_WARMUP_83=PASS METAL=METAL_READY')
-        for repeat in (1,2):
-            order=list(jobs)
-            random.Random(1900+repeat).shuffle(order)
-            for i,job in enumerate(order,1):
-                name='%d-%s.json'%(repeat,job['id'])
-                row=trial(*args,i,task=job,stream=False,trace=traces/name)
-                row.update(id=job['id'],lane=job['lane'],repeat=repeat,response_file=name)
-                row['grade']=score_job(job,row)
-                report['results'].append(row)
-                save()
-                if row['grade']['issues']:
-                    say('CHECK='+job['id'],'PASS_NO='+str(repeat),'ISSUES='+','.join(row['grade']['issues']))
-                if i%5==0: say('PASS_NO='+str(repeat),'DONE=%d/%d'%(i,len(order)))
+        if rules:
+            rule_trials(args,work,jobs,report,save)
+        else:
+            for repeat in (1,2):
+                order=list(jobs)
+                random.Random(1900+repeat).shuffle(order)
+                for i,job in enumerate(order,1):
+                    name='%d-%s.json'%(repeat,job['id'])
+                    row=trial(*args,i,task=job,stream=False,trace=traces/name)
+                    row.update(id=job['id'],lane=job['lane'],repeat=repeat,response_file=name)
+                    row['grade']=score_job(job,row)
+                    report['results'].append(row)
+                    save()
+                    if row['grade']['issues']:
+                        say('CHECK='+job['id'],'PASS_NO='+str(repeat),'ISSUES='+','.join(row['grade']['issues']))
+                    if i%5==0: say('PASS_NO='+str(repeat),'DONE=%d/%d'%(i,len(order)))
         vm_sample(p.pid,'END',start,work)
         check(metal_status(work,alias,port)=='METAL_READY','METAL_EXECUTION_UNCONFIRMED')
     samples=[json.loads(line) for line in (work/'memory.jsonl').read_text().splitlines()]
     swap=list(dict.fromkeys(r['swap_used'] for r in samples))
     report['swap_readings']=swap
+    if rules:
+        rule_review(work,report)
+        save()
+        say('REVIEW='+str(work/'review.txt'))
+        say('SWAP_READINGS='+','.join(swap[:8]),'RULES_COMPARISON_COMPLETE=YES PRODUCTION_CERTIFIED=NO')
+        return
     rows=report['results']
     report['summary']=business_summary(jobs,rows)
     notes=['Swarm local workload review','',
@@ -1071,7 +1320,7 @@ def bench(lab,extended=False,replay=None,paired=False,workloads=False):
         model=assets(lab,work,cached_only=long_run)
         if workloads:
             headroom(WEIGHT_BYTES)
-            business_run(work,env,giz,model)
+            business_run(work,env,giz,model,rules=workloads=='rules')
             return
         if paired:
             headroom(WEIGHT_BYTES)
@@ -1100,6 +1349,7 @@ def main():
     os.umask(0o077)
     parser=argparse.ArgumentParser(description=__doc__)
     modes=parser.add_mutually_exclusive_group()
+    modes.add_argument('--compare-rules',action='store_true',help='Compare direct decisions with fact extraction and local business rules')
     modes.add_argument('--workloads',action='store_true',help='Run 30 local business cases twice on the cached model')
     modes.add_argument('--extended',action='store_true',help='Use cached assets and run 8K tests')
     modes.add_argument('--compare-kv',type=Path,metavar='PREVIOUS_RUN',
@@ -1127,7 +1377,9 @@ def main():
     with (lab/'.qwen35-9b.lock').open('a') as lock:
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: raise Stop('BENCH_ALREADY_RUNNING')
-        if opts.workloads:
+        if opts.compare_rules:
+            bench(lab,workloads='rules')
+        elif opts.workloads:
             bench(lab,workloads=True)
         elif opts.compare_top_k is not None:
             bench(lab,replay=audit_responses(prior),paired='top_k')
