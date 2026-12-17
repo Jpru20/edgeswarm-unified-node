@@ -8,6 +8,7 @@ Usage: python3 -I swarm_mac_gizinfer_qwen35_9b.py [--extended] ~/swarm-gizbench-
        python3 -I swarm_mac_gizinfer_qwen35_9b.py --workloads ~/swarm-gizbench-v1.XXXX
        python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-rules ~/swarm-gizbench-v1.XXXX
        python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-gemma PATH_TO_QWEN_WORKLOAD_RUN
+       python3 -I swarm_mac_gizinfer_qwen35_9b.py --compare-gemma-json PATH_TO_GEMMA_RUN
 The default 2K smoke test can fetch pinned text assets. The optional 8K run
 and the diagnostic replay use only verified local assets. All inputs are synthetic.
 """
@@ -876,6 +877,8 @@ def business_request(port,alias,job,trace):
         # llama.cpp uses the template flag and --reasoning off where available.
         body.pop('reasoning_effort')
         body['cache_prompt']=False
+        if job.get('json_object'):
+            body['response_format']={'type':'json_object'}
         if job.get('warmup'):
             body['messages']=body['messages'][1:]
             body['max_tokens']=128
@@ -888,7 +891,7 @@ def business_request(port,alias,job,trace):
         elapsed=round((CLOCK()-start)*1000,1)
         check(len(raw)<=1048576,'WORKLOAD_RESPONSE_TOO_LARGE')
         trace.write_bytes(raw)
-        check(r.status==200,'WORKLOAD_HTTP_'+str(r.status))
+        check(r.status==200,('GEMMA_JSON_HTTP_' if job.get('json_object') else 'WORKLOAD_HTTP_')+str(r.status))
     finally: conn.close()
     try:
         obj=json.loads(raw)
@@ -1320,20 +1323,31 @@ def gemma_model():
     raise Stop('GEMMA_LOCAL_SHA_MISMATCH' if seen else 'GEMMA_LOCAL_GGUF_MISSING')
 
 def read_qwen_workloads(prior):
-    check(prior.name.startswith('qwen35-9b-run.') and prior.is_dir() and not prior.is_symlink()
-          and prior.stat().st_uid==os.geteuid(),'CHECK_QWEN_WORKLOAD_RUN')
+    return read_saved_workloads(prior,False)
+
+def read_saved_workloads(prior,gemma):
+    tag='GEMMA' if gemma else 'QWEN'
+    prefix='gemma4-e4b-run.' if gemma else 'qwen35-9b-run.'
+    check(prior.name.startswith(prefix) and prior.is_dir() and not prior.is_symlink()
+          and prior.stat().st_uid==os.geteuid(),'CHECK_'+tag+'_WORKLOAD_RUN')
     path=prior/'metrics.json'
-    check(path.is_file() and not path.is_symlink() and path.stat().st_size<8*2**20,'QWEN_METRICS_MISSING')
+    check(path.is_file() and not path.is_symlink() and path.stat().st_size<8*2**20,tag+'_METRICS_MISSING')
     raw=path.read_bytes()
     ref=json.loads(raw)
     expected=dict(suite='swarm-local-workloads-v1',model=MODEL,revision=REVISION,version=VERSION,
                   context=LONG_CONTEXT,kv=KV,slots=1,temperature=0,max_tokens=512)
     jobs=business_cases()
+    if gemma:
+        expected=dict(suite='swarm-local-workloads-v1',model=GEMMA_FILE,model_sha256=GEMMA_SHA,
+                      engine='llama.cpp',metal='offloaded',context=LONG_CONTEXT,kv='f16',slots=1,
+                      temperature=0,max_tokens=512,cache_prompt=False)
+        check(not ref.get('json_object_mode') and re.fullmatch(r'qwen35-9b-run[.][A-Za-z0-9_-]+',
+              str(ref.get('reference',''))),'CHECK_GEMMA_BASELINE')
     check(ref.get('complete') is True and all(ref.get(k)==v for k,v in expected.items()),
-          'QWEN_WORKLOAD_SETTINGS_CHANGED')
-    check(ref.get('cases')==jobs and len(ref.get('results',[]))==60,'QWEN_CASES_OR_COUNT_CHANGED')
+          tag+'_WORKLOAD_SETTINGS_CHANGED')
+    check(ref.get('cases')==jobs and len(ref.get('results',[]))==60,tag+'_CASES_OR_COUNT_CHANGED')
     folder=prior/'responses'
-    check(folder.is_dir() and not folder.is_symlink(),'MISSING_QWEN_RESPONSES')
+    check(folder.is_dir() and not folder.is_symlink(),'MISSING_'+tag+'_RESPONSES')
     for repeat in (1,2):
         order=list(jobs)
         random.Random(1900+repeat).shuffle(order)
@@ -1341,12 +1355,12 @@ def read_qwen_workloads(prior):
             row=ref['results'][(repeat-1)*len(jobs)+i]
             name='%d-%s.json'%(repeat,job['id'])
             check((row['repeat'],row['id'],row['lane'],row['response_file'])==
-                  (repeat,job['id'],job['lane'],name),'QWEN_CASE_ORDER_CHANGED')
+                  (repeat,job['id'],job['lane'],name),tag+'_CASE_ORDER_CHANGED')
             path=folder/name
             check(path.is_file() and not path.is_symlink() and path.stat().st_size<=1048576,
-                  'MISSING_QWEN_TRACE_'+name)
+                  'MISSING_'+tag+'_TRACE_'+name)
             data=path.read_bytes()
-            check(hashlib.sha256(data).hexdigest()==row['response_sha256'],'QWEN_TRACE_DIGEST_'+name)
+            check(hashlib.sha256(data).hexdigest()==row['response_sha256'],tag+'_TRACE_DIGEST_'+name)
             obj=json.loads(data)
             choice=obj['choices'][0]
             m=choice['message']
@@ -1355,9 +1369,9 @@ def read_qwen_workloads(prior):
             check(len(obj['choices'])==1 and text==row['text'] and choice.get('finish_reason')==row['finish']
                   and reasoning==row['reasoning'] and type(row['total_ms']) in (float,int)
                   and 0<row['total_ms']<float('inf') and score_job(job,row)==row['grade'],
-                  'QWEN_TRACE_OR_SCORE_CHANGED_'+name)
+                  tag+'_TRACE_OR_SCORE_CHANGED_'+name)
     ref['metrics_sha256']=hashlib.sha256(raw).hexdigest()
-    say('QWEN_SAVED_RESPONSES_VERIFIED=60/60 PROMPTS_ORDER_AND_GRADES=PASS')
+    say(tag+'_SAVED_RESPONSES_VERIFIED=60/60 PROMPTS_ORDER_AND_GRADES=PASS')
     return ref
 
 def gemma_metal_evidence(data):
@@ -1509,16 +1523,55 @@ def matched_results(work,ref,report):
     (work/'review.txt').write_text('\n'.join(notes)+'\n')
     say('PAIRED_REVIEW='+str(work/'review.txt'))
 
-def compare_gemma(lab,prior):
+OBJECT_JOBS=('support','feedback','sales','meeting')
+
+def json_mode_summary(old,ref,report):
+    # Compare raw model replies only. A matching value inside Markdown still fails.
+    rows=report['results']
+    original=old['results']
+    check(sum(r['json_object_requested'] for r in rows)==40,'JSON_MODE_COUNT')
+    out=report['json_comparison']={}
+    for title,source in [('QWEN',ref['results']),('GEMMA_DEFAULT',original),('GEMMA_JSON',rows)]:
+        obj=[r for r in source if r['lane'] in OBJECT_JOBS]
+        check(len(obj)==40,'OBJECT_COUNT_CHANGED')
+        entry=out[title]=dict(correct=sum(r['grade']['ok'] for r in obj),
+            format_errors=sum('format' in r['grade']['issues'] for r in obj),
+            structured=sum(r['grade']['ok'] for r in source if r['lane']!='rewrite'),
+            median_ms=round(statistics.median(r['total_ms'] for r in obj),2))
+        say(title,'RAW_OBJECTS_CORRECT=%d/40'%entry['correct'],
+            'FORMAT_ERRORS='+str(entry['format_errors']),'ALL_STRUCTURED=%d/50'%entry['structured'],
+            'OBJECT_MEDIAN_MS='+str(entry['median_ms']))
+    pairs=[(a,b) for a,b in zip(original,rows) if a['lane'] in OBJECT_JOBS]
+    failures=[b for a,b in pairs if 'format' in a['grade']['issues']]
+    out['recovered']=sum(r['grade']['ok'] for r in failures)
+    out['previously_correct_now_wrong']=sum(a['grade']['ok'] and not b['grade']['ok'] for a,b in pairs)
+    say('PRIOR_FORMAT_ERRORS_NOW_CORRECT=%d/%d'%(out['recovered'],len(failures)),
+        'PREVIOUSLY_CORRECT_NOW_WRONG='+str(out['previously_correct_now_wrong']))
+    for lane in ('dispatch','rewrite'):
+        same=sum(a['text']==b['text'] and a['finish']==b['finish']
+                 for a,b in zip(original,rows) if a['lane']==lane)
+        say('UNCHANGED_REQUESTS='+lane.upper(),'IDENTICAL_REPLIES=%d/10'%same)
+    say('GEMMA_JSON_COMPARISON_COMPLETE=YES')
+
+def compare_gemma(lab,prior,json_mode=False):
+    if json_mode:
+        baseline_path=prior
+        old=read_saved_workloads(baseline_path,True)
+        prior=lab/old['reference']
     ref=read_qwen_workloads(prior)
+    if json_mode:
+        check(ref['metrics_sha256']==old['reference_sha256'],'GEMMA_QWEN_REFERENCE_MISMATCH')
     check(LLAMA_PATH.is_file() and os.access(LLAMA_PATH,os.X_OK),'SWARM_LLAMA_NOT_FOUND')
     say('PROVIDER='+idle())
     check(shutil.disk_usage(lab).free>2*GIB,'LOW_DISK_SPACE')
     model=gemma_model()
     exe_sha=digest(LLAMA_PATH)
+    if json_mode:
+        check(exe_sha==old['binary_sha256'],'LLAMA_BINARY_CHANGED_SINCE_BASELINE')
+        say('JSON_OBJECT_REQUESTS=40 CONTROL_REQUESTS=20 RAW_SCORING=YES')
     say('MODEL='+GEMMA_FILE,'MODEL_SHA256=PASS','LLAMA_BINARY_SHA256='+exe_sha)
     headroom(model.stat().st_size)
-    work=Path(tempfile.mkdtemp(dir=lab,prefix='gemma4-e4b-run.'))
+    work=Path(tempfile.mkdtemp(dir=lab,prefix='gemma4-e4b-json.' if json_mode else 'gemma4-e4b-run.'))
     say('RUN='+str(work))
     (work/'tmp').mkdir()
     traces=work/'responses'
@@ -1530,6 +1583,9 @@ def compare_gemma(lab,prior):
                 temperature=0,max_tokens=512,cache_prompt=False,reference=prior.name,
                 reference_sha256=ref['metrics_sha256'],cases=jobs,results=[],
                 complete=False,production_certified=False)
+    if json_mode:
+        report.update(json_object_mode=True,gemma_baseline=baseline_path.name,
+                      gemma_baseline_sha256=old['metrics_sha256'])
     def save():
         tmp=work/'metrics.tmp'
         tmp.write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
@@ -1548,7 +1604,10 @@ def compare_gemma(lab,prior):
             for i,base in enumerate(ref['results'],1):
                 job=lookup[base['id']]
                 name=base['response_file']
-                row=trial(*args,i,task=dict(prompt=job['prompt'],gemma=True),stream=False,trace=traces/name)
+                obj=json_mode and job['lane'] in OBJECT_JOBS
+                task=dict(prompt=job['prompt'],gemma=True,json_object=obj)
+                row=trial(*args,i,task=task,stream=False,trace=traces/name)
+                if json_mode: row['json_object_requested']=obj
                 row.update(id=job['id'],lane=job['lane'],repeat=base['repeat'],response_file=name)
                 row['grade']=score_job(job,row)
                 report['results'].append(row)
@@ -1568,6 +1627,9 @@ def compare_gemma(lab,prior):
     check(digest(prior/'metrics.json')==ref['metrics_sha256'],'QWEN_METRICS_CHANGED_DURING_RUN')
     check(digest(LLAMA_PATH)==exe_sha,'LLAMA_BINARY_CHANGED_DURING_RUN')
     matched_results(work,ref,report)
+    if json_mode:
+        check(digest(baseline_path/'metrics.json')==old['metrics_sha256'],'GEMMA_BASELINE_CHANGED')
+        json_mode_summary(old,ref,report)
     report['complete']=True
     save()
     say('SAME_PROMPTS_AND_ORDER=PASS GEMMA_COMPARISON_COMPLETE=YES PRODUCTION_CERTIFIED=NO')
@@ -1621,7 +1683,7 @@ def bench(lab,extended=False,replay=None,paired=False,workloads=False):
         raise
 
 def main():
-    say('=== SWARM MAC GEMMA 4 E4B / QWEN3.5 9B ===' if '--compare-gemma' in sys.argv
+    say('=== SWARM MAC GEMMA 4 E4B / QWEN3.5 9B ===' if any(x.startswith('--compare-gemma') for x in sys.argv)
         else '=== SWARM MAC GIZINFER QWEN3.5 9B ===')
     check(platform.system()=='Darwin' and platform.machine()=='arm64'
           and os.geteuid()!=0,'USE_APPLE_SILICON_MAC')
@@ -1630,6 +1692,8 @@ def main():
     os.umask(0o077)
     parser=argparse.ArgumentParser(description=__doc__)
     modes=parser.add_mutually_exclusive_group()
+    modes.add_argument('--compare-gemma-json',type=Path,metavar='GEMMA_RUN',
+                       help='Compare native JSON object output with the saved Gemma and Qwen runs')
     modes.add_argument('--compare-gemma',type=Path,metavar='QWEN_WORKLOAD_RUN',
                        help='Replay the saved 60 business tasks locally with the installed Gemma 4 E4B and llama.cpp')
     modes.add_argument('--compare-rules',action='store_true',help='Compare direct decisions with fact extraction and local business rules')
@@ -1643,7 +1707,7 @@ def main():
                        help='Audit response bodies and compare JSON at temperature zero with and without top_k=1')
     parser.add_argument('lab',nargs='?',type=Path)
     opts=parser.parse_args()
-    source=opts.compare_kv or opts.compare_stream or opts.compare_top_k or opts.compare_gemma
+    source=opts.compare_kv or opts.compare_stream or opts.compare_top_k or opts.compare_gemma or opts.compare_gemma_json
     if source is not None:
         check(opts.lab is None,'SPECIFY_ONLY_PREVIOUS_RUN')
         prior=source.expanduser().absolute()
@@ -1660,7 +1724,9 @@ def main():
     with (lab/'.qwen35-9b.lock').open('a') as lock:
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: raise Stop('BENCH_ALREADY_RUNNING')
-        if opts.compare_gemma is not None:
+        if opts.compare_gemma_json is not None:
+            compare_gemma(lab,prior,json_mode=True)
+        elif opts.compare_gemma is not None:
             compare_gemma(lab,prior)
         elif opts.compare_rules:
             bench(lab,workloads='rules')
