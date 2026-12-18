@@ -49,6 +49,24 @@ fn safe_path(s:&str)->bool{
 }
 
 impl EngineProfileV190{
+    pub(crate) fn launcher(&self)->&'static str {
+        match (self.platform.as_str(),self.engine.as_str()){
+            ("windows","gizinfer")=>super::windows_giz_v190::EXE,
+            ("linux","gizinfer")=>".giz/bin/giz",
+            ("linux","zinc")=>"zinc/zig-out/bin/zn",
+            _=>"",
+        }
+    }
+
+    pub(crate) fn for_this_host(&self)->bool {
+        if self.platform!=std::env::consts::OS || self.architecture!="x64"
+            || !cfg!(target_arch="x86_64") {return false;}
+        #[cfg(windows)]
+        {return super::windows_giz_v190::detect().is_some_and(|c|c.matches(self));}
+        #[cfg(not(windows))]
+        {cfg!(target_os="linux")}
+    }
+
     pub(crate) fn tier_v190(&self)->Result<u8,String>{
         match self.capability.as_str(){
             "Neural-Inference-3B"|"Neural-Inference-4B"=>Ok(2),
@@ -66,7 +84,8 @@ impl EngineProfileV190{
         self.tier_v190()?;
         if !self.production_certified
             ||!self.approved_gpu_name.as_ref().is_some_and(|s|!s.trim().is_empty())
-            ||!matches!(self.acceleration.as_deref(),Some("cuda"|"vulkan")){
+            ||!matches!((self.platform.as_str(),self.acceleration.as_deref()),
+                ("linux",Some("cuda"|"vulkan"))|("windows",Some("cuda"|"hip"))){
             return Err("engine_production_profile_not_certified".into());
         }
         Ok(())
@@ -78,8 +97,10 @@ impl EngineProfileV190{
             "gizinfer"=>Engine::GizInfer,
             _=>return Err("engine_profile_runtime_invalid".into()),
         };
+        let windows=self.platform=="windows";
         if !safe_path(&self.profile_id)||self.profile_id.contains('/')
-            ||self.platform!="linux"||self.architecture!="x64"
+            ||!(self.platform=="linux" || super::windows_giz_v190::validate_profile(self))
+            ||self.architecture!="x64"
             ||self.context_tokens<256
             ||self.context_tokens>if engine==Engine::GizInfer{32768}else{8192}
             ||self.max_output_tokens==0
@@ -103,17 +124,15 @@ impl EngineProfileV190{
                     return Err("engine_artifact_url_invalid".into());
                 }
             }
-            if f.bytes==0||!safe_path(&f.path)||!paths.insert(&f.path)
+            if f.bytes==0||!safe_path(&f.path)
+                ||(windows&&!super::windows_giz_v190::safe_windows_path(&f.path))
+                ||!paths.insert(if windows{f.path.to_ascii_lowercase()}else{f.path.clone()})
                 ||f.sha256.len()!=64
                 ||!f.sha256.bytes().all(|b|b.is_ascii_hexdigit()){
                 return Err("engine_profile_artifact_invalid".into());
             }
         }
-        let executable=match engine{
-            Engine::Zinc=>"zinc/zig-out/bin/zn",
-            Engine::GizInfer=>".giz/bin/giz",
-            _=>unreachable!(),
-        };
+        let executable=self.launcher();
         if !self.runtime_files.iter().any(|f|f.path==executable){
             return Err("engine_profile_executable_missing".into());
         }
@@ -156,6 +175,14 @@ impl EngineProfileV190{
                 let entry=entry.map_err(|_|"engine_pack_entry_failed")?;
                 let path=entry.path();
                 let kind=entry.file_type().map_err(|_|"engine_pack_type_failed")?;
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if entry.metadata().map_err(|_|"engine_pack_metadata")?
+                        .file_attributes()&0x400!=0{
+                        return Err("engine_pack_reparse_point".into());
+                    }
+                }
                 if kind.is_dir(){pending.push(path);continue;}
                 if !kind.is_file(){
                     return Err("engine_pack_nonregular_artifact".into());
@@ -181,7 +208,14 @@ impl EngineProfileV190{
     }
 
     pub(crate) fn require_resources(&self)->Result<(),String>{
-        if !cfg!(all(target_os="linux",target_arch="x86_64")){
+        #[cfg(windows)]
+        {
+            let card=super::windows_giz_v190::detect().ok_or("windows_giz_hardware_ineligible")?;
+            return card.require(self,crate::core::hardware::HardwareInfo::detect().available_memory_bytes);
+        }
+        #[cfg(not(windows))]
+        {
+        if !self.for_this_host(){
             return Err("engine_profile_platform_unsupported".into());
         }
         let hw=crate::core::hardware::HardwareInfo::detect();
@@ -208,6 +242,7 @@ impl EngineProfileV190{
             return Err("engine_profile_insufficient_vram".into());
         }
         Ok(())
+        }
     }
 }
 

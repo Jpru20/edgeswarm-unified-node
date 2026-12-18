@@ -2,6 +2,8 @@
 //! No customer jobs, credentials, capability advertisement or app release wiring.
 #![allow(dead_code)]
 
+#[cfg(windows)]
+use crate::runtime::windows_giz_v190::native as win;
 use crate::runtime::multi_runtime_v1::{self, CandidateModel, LaunchInputs, LaunchPlan, Protocol};
 use reqwest::{blocking::{Client, Response}, redirect::Policy};
 use serde_json::{json, Value};
@@ -39,6 +41,10 @@ pub struct ManagedCandidate {
     stopped: bool,
     #[cfg(target_os="linux")]
     _workspace_v190: Option<GizWorkspaceV190>,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+    #[cfg(windows)]
+    _workspace_v190: Option<win::Workspace>,
     base_url:String,
     pub(super) limits_v190:Option<(u32,u32)>,
 }
@@ -185,12 +191,13 @@ fn read_sse<R: BufRead,F:FnMut(&str)->bool>(mut reader:R, mut on_text:F)
 
 impl ManagedCandidate {
     fn start(plan: LaunchPlan, timeout:Duration) -> Result<Self,String> {
-        Self::start_guarded_v190(plan,timeout,||Ok(()))
+        Self::start_guarded_v190(plan,timeout,||Ok(()),None)
     }
 
     pub(super) fn start_guarded_v190(
         mut plan:LaunchPlan,timeout:Duration,
         mut check:impl FnMut()->Result<(),String>,
+        _profile:Option<&crate::runtime::engine_profile_v190::EngineProfileV190>,
     )->Result<Self,String>{
         check()?;
         if plan.port==0 || plan.port==18081 { return Err("candidate_port_forbidden".into()); }
@@ -201,6 +208,13 @@ impl ManagedCandidate {
         let workspace=if plan.executable==plan.cwd.join(".giz/bin/giz"){
             Some(GizWorkspaceV190::prepare(&mut plan)?)
         }else{None};
+        #[cfg(windows)]
+        let (workspace,device)=if let Some(profile)=_profile {
+            let (ws,id)=win::prepare(&mut plan,profile,&mut check)?;
+            profile.require_resources()?;
+            check()?;
+            (Some(ws),Some(id))
+        }else{(None,None)};
         let mut command=Command::new(&plan.executable);
         command.args(&plan.args).current_dir(&plan.cwd).env_clear()
             .env("LANG","C.UTF-8").envs(plan.env.iter().map(|(k,v)|(k,v)))
@@ -208,7 +222,7 @@ impl ManagedCandidate {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            // Keep the mock child runnable on Windows without opening a console.
+            if _profile.is_some(){ command.stdout(Stdio::piped()).stderr(Stdio::piped()); }
             if let Some(root)=std::env::var_os("SystemRoot") { command.env("SystemRoot",root); }
             command.creation_flags(0x08000000);
         }
@@ -216,13 +230,30 @@ impl ManagedCandidate {
         // Never attach to, terminate, or adopt an unrelated listening process.
         drop(guard);
         let child=command.spawn().map_err(|e| format!("candidate_spawn_failed:{e}"))?;
+        #[cfg(windows)]
+        let mut child=child;
+        #[cfg(windows)]
+        let (job,ready)=if let (Some(p),Some(id))=(_profile,device){
+            let owner=win::own(&mut child)?;
+            let rx=win::readiness(&mut child,plan.port,&id,p.acceleration.as_deref().unwrap_or(""),p.context_tokens);
+            (Some(owner),Some(rx))
+        }else{(None,None)};
         let mut this=Self{child,client:http,protocol:plan.protocol,port:plan.port,stopped:false,
-            #[cfg(target_os="linux")]
+            #[cfg(windows)]
+            job,
+            #[cfg(any(target_os="linux",windows))]
             _workspace_v190:workspace,
             limits_v190:None,base_url:format!("http://127.0.0.1:{}",plan.port)};
         if let Err(e)=this.wait_ready(timeout,&mut check) {
             let cleanup=this.stop();
             return Err(format!("{e};cleanup={}",cleanup.is_ok()));
+        }
+        #[cfg(windows)]
+        if let Some(rx)=ready{
+            if rx.recv_timeout(Duration::from_secs(3))!=Ok(true){
+                this.stop_verified_v1()?;
+                return Err("windows_giz_gpu_unconfirmed".into());
+            }
         }
         Ok(this)
     }
@@ -345,6 +376,8 @@ impl ManagedCandidate {
                 self.child.kill().map_err(|_| "candidate_stop_failed")?;
                 self.child.wait().map_err(|_| "candidate_wait_failed")?;
             }
+            #[cfg(windows)]
+            drop(self.job.take());
             self.stopped=true;
         }
         let deadline=Instant::now()+Duration::from_secs(5);

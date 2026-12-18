@@ -280,6 +280,13 @@ fn real(engine:&str,sha:&str)->Result<(),String>{
 fn run()->Result<(),String>{
     let a:Vec<String>=env::args().skip(1).collect();
     match a.as_slice(){
+        #[cfg(windows)]
+        [s] if s=="--windows-eligibility"=>{
+            let candidate=edgeswarm_unified_node_lib::runtime::windows_giz_candidate_v190();
+            println!("WINDOWS_35B_CANDIDATE={}",candidate.unwrap_or(Value::Null));
+            println!("HARDWARE_ONLY=YES");
+            Ok(())
+        },
         [s] if s=="--selftest"=>selftest(),
         args if args.first().map(String::as_str)==Some("--cache-ram")=>{
             let port=args.windows(2).find(|p|p[0]=="--port")

@@ -90,7 +90,11 @@ pub struct MacosModelRetirementV177 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedModelRegistryPayloadV1 {
+    // Released Mac/Linux clients validate every entry in engineProfilesV190
+    // as Linux. Keep Windows profiles under their own key in the same signed
+    // payload. Older readers ignore unknown top-level fields.
     #[serde(default)]
+    #[cfg_attr(windows,serde(rename="windowsEngineProfilesV190"))]
     pub engine_profiles_v190:
         Vec<crate::runtime::engine_profile_v190::EngineProfileV190>,
 
@@ -574,20 +578,34 @@ fn validate_registry_payload_v171(
         }
     }
 
+    validate_engine_bindings_v190(payload,cfg!(windows))?;
+    validate_windows_retirements_v177(payload)?;
+    validate_macos_retirements_v177(payload)?;
+    Ok(())
+}
+
+fn validate_engine_bindings_v190(payload:&SignedModelRegistryPayloadV1,windows:bool)->Result<(),String>{
     let mut profile_ids=HashSet::new();
-    let mut selected_ids=payload.models.iter()
+    let selected_ids=payload.models.iter()
         .map(|m|m.selected_model.to_ascii_lowercase())
         .collect::<HashSet<_>>();
+    // Linux retains a unique model binding. Windows binds the exact GPU too.
+    let mut bindings=HashSet::new();
     for profile in &payload.engine_profiles_v190{
         profile.validate()?;
+        if (profile.platform=="windows")!=windows{
+            return Err("engine_profile_wrong_platform_list".into());
+        }
+        let gpu=if profile.platform=="windows" {
+            profile.approved_gpu_name.as_deref().unwrap_or("").to_ascii_lowercase()
+        }else{String::new()};
+        let id=profile.selected_model.to_ascii_lowercase();
         if !profile_ids.insert(profile.profile_id.to_ascii_lowercase())
-            ||!selected_ids.insert(profile.selected_model.to_ascii_lowercase()){
+            ||selected_ids.contains(&id)||!bindings.insert((&profile.platform,id,gpu)){
             return Err("engine_profile_duplicate_identity".into());
         }
     }
 
-    validate_windows_retirements_v177(payload)?;
-    validate_macos_retirements_v177(payload)?;
     Ok(())
 }
 
@@ -927,6 +945,49 @@ pub fn refresh_or_cached_model_registry_v171()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_35b_registry_isolated_from_released_clients(){
+        use crate::runtime::windows_giz_v190::{Variant,tests::profile};
+        let win=profile(Variant::Fp4);
+        let mut linux=win.clone();
+        linux.profile_id="linux-test".into();
+        linux.platform="linux".into();
+        linux.runtime_files[0].path=".giz/bin/giz".into();
+        let payload=valid_payload_v171();
+        let mut data=serde_json::json!({
+            "registryVersion":payload.registry_version,"issuedAtUnix":payload.issued_at_unix,
+            "expiresAtUnix":payload.expires_at_unix,"models":[],
+            "engineProfilesV190":[linux],"windowsEngineProfilesV190":[win]
+        });
+        let mut parsed:SignedModelRegistryPayloadV1=serde_json::from_value(data.clone()).unwrap();
+        parsed.models=payload.models.clone();
+        validate_registry_payload_v171(&parsed).unwrap();
+        assert_eq!(parsed.engine_profiles_v190,if cfg!(windows){vec![win]}else{vec![linux]});
+        data.as_object_mut().unwrap().remove("windowsEngineProfilesV190");
+        let mut old:SignedModelRegistryPayloadV1=serde_json::from_value(data).unwrap();
+        old.models=payload.models;
+        validate_registry_payload_v171(&old).unwrap();
+        assert_eq!(old.engine_profiles_v190.is_empty(),cfg!(windows));
+    }
+
+    #[test]
+    fn windows_35b_signed_bindings_are_unambiguous(){
+        use crate::runtime::windows_giz_v190::{Variant,tests::profile};
+        let mut payload=valid_payload_v171();
+        let win=profile(Variant::Fp4);
+        let mut other=win.clone();
+        other.profile_id="second-gpu".into();
+        other.approved_gpu_name=Some("Another GPU".into());
+        payload.engine_profiles_v190=vec![win.clone(),other];
+        assert_eq!(validate_engine_bindings_v190(&payload,false).unwrap_err(),"engine_profile_wrong_platform_list");
+        validate_engine_bindings_v190(&payload,true).unwrap();
+        payload.engine_profiles_v190[1].approved_gpu_name=win.approved_gpu_name;
+        assert!(validate_engine_bindings_v190(&payload,true).is_err());
+        payload.engine_profiles_v190.pop();
+        payload.models[0].selected_model=win.selected_model;
+        assert!(validate_engine_bindings_v190(&payload,true).is_err());
+    }
 
     fn valid_payload_v171()
         -> SignedModelRegistryPayloadV1

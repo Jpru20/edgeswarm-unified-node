@@ -41,7 +41,7 @@ pub(super) fn profile<'a>(
     registry:&'a VerifiedSignedModelRegistryV1,id:&str,
 )->Option<&'a EngineProfileV190>{
     registry.payload.engine_profiles_v190.iter()
-        .find(|p|p.selected_model==id)
+        .find(|p|p.selected_model==id && p.for_this_host())
 }
 
 pub(super) fn activate(
@@ -111,9 +111,9 @@ pub(super) fn restrict_heartbeat(
     h.capabilities=vec![p.capability.clone()];
     h.eligible_model_capabilities=h.capabilities.clone();
     if p.engine=="gizinfer"{
-        h.capabilities.extend(["Web-Retrieval-Tool-V1".into(),"Web-Retrieval-Node-Owned-V1".into()]);
+        if p.platform=="linux"{h.capabilities.extend(["Web-Retrieval-Tool-V1".into(),"Web-Retrieval-Node-Owned-V1".into()]);}
         let model=p.model_files.iter().find(|f|f.path=="model/model.safetensors").ok_or("engine_model_artifact_missing")?;
-        let runtime=p.runtime_files.iter().find(|f|f.path==".giz/bin/giz").ok_or("engine_runtime_artifact_missing")?;
+        let runtime=p.runtime_files.iter().find(|f|f.path==p.launcher()).ok_or("engine_runtime_artifact_missing")?;
         h.metadata.runtime_context_v176=Some(json!({
             "version":"managed-engine-context-v190","profileId":p.profile_id,
             "modelId":p.selected_model,"modelArtifactId":p.artifact_id,
@@ -145,6 +145,10 @@ pub(super) fn refresh(
         idle_provisioning_v1::{Record,Stage},node_control_v1::Operation};
     let p=provisioning::approved_engine_profile_v190(rec,signed)?;
     p.require_production_v190()?;
+    // Reject unsupported or unavailable Windows cards before stopping the
+    // certified fallback. Re-check free memory after the old server exits.
+    #[cfg(windows)]
+    if !p.for_this_host(){return Err("windows_engine_ineligible".into());}
     let target_identity=identity(p,state)?;
 
     let prior=m.run(|_|{
@@ -275,4 +279,47 @@ pub(super) fn require_active_approval(
         return Err("engine_active_identity_changed".into());
     }
     Ok(())
+}
+
+// No blanket change to Windows job transport. A candidate is only an offer.
+// Enrollment needs the matching signed Windows profile, an exact recommendation,
+// and a response from the existing independent control signer. A stored signed
+// command must never be bypassed by falling back to uncontrolled polling.
+#[cfg(windows)]
+pub(super) fn windows_control_scope(
+    state:&NodeState,stop:&AtomicBool,hardware:&str,wallet:&str,key:&str,bearer:&str,
+)->Result<Option<crate::core::controlled_execution_v1::WindowsControlScope>,String>{
+    use crate::core::{controlled_execution_v1::{approved_control_signer,WindowsControlScope},
+        model_provisioning::approved_engine_profile_v190,
+        node_control_client_v1::{ControlClient,ControlStore},node_control_v1::LocalIntent,
+        signed_model_registry::active_or_cached_model_registry_v171};
+    let root=crate::adapters::app_data_dir().join("node-control-v1");
+    let signer=approved_control_signer().ok_or("controlled_signer_not_approved")?;
+    if root.try_exists().map_err(|_|"control_store_directory_failed")?
+        && ControlStore::open(&root,hardware,signer)?.saved()?.is_some(){
+        return WindowsControlScope::enter().map(Some);
+    }
+    if !controlled_local_running_v1(stop)
+        ||crate::core::production_task_http::api_base()!="https://api.edgeswarm.io"
+        ||env::var("EDGESWARM_LLAMA_BASE_URL").is_ok_and(|v|!v.trim().is_empty())
+        ||crate::core::execution_model::primary_certified_model(state).is_none(){
+        return Ok(None);
+    }
+    let Some(signed)=active_or_cached_model_registry_v171() else{return Ok(None)};
+    let Some(p)=signed.payload.engine_profiles_v190.iter()
+        .find(|p|p.for_this_host()&&p.require_production_v190().is_ok()) else{return Ok(None)};
+    let mut payload=model_recommendation_payload_v1(state);
+    if payload["windowsGizInferCandidateV190"]["modelId"]!=p.selected_model{return Ok(None);}
+    payload["supportsSignedEngineProfilesV190"]=json!(true);
+    let Ok(rec)=fetch_model_recommendation_v1("https://api.edgeswarm.io",&payload)
+        else{return Ok(None)};
+    if approved_engine_profile_v190(&rec,&signed).ok()!=Some(p)
+        ||p.require_resources().is_err()||!controlled_local_running_v1(stop){return Ok(None);}
+    let client=ControlClient::new_https("https://api.edgeswarm.io/","api.edgeswarm.io")?;
+    let store=ControlStore::open(&root,hardware,signer)?;
+    if client.poll(&store,wallet,key,bearer,LocalIntent::Running).is_err(){
+        println!("WINDOWS_GIZ_CONTROL_UNCONFIRMED=true");
+        if store.saved()?.is_none(){return Ok(None);}
+    }
+    WindowsControlScope::enter().map(Some)
 }

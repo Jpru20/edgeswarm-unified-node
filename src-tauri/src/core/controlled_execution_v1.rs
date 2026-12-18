@@ -6,6 +6,25 @@ use super::{controlled_attempt_transport_v1::{AttemptTransport,BoundAssignment,E
 use serde_json::{json,Value};
 use std::{fs::{self,OpenOptions,File},io::Write,path::Path,sync::{atomic::{AtomicBool,AtomicU64,Ordering},mpsc},thread,time::{Duration,Instant}};
 
+// Only the provider holding the instance lock enters this scope. Windows
+// persists the signed control snapshot before any worker can be admitted.
+#[cfg(windows)]
+static WINDOWS_CONTROL:AtomicBool=AtomicBool::new(false);
+#[cfg(windows)]
+pub(crate) struct WindowsControlScope(());
+#[cfg(windows)]
+impl WindowsControlScope {
+    pub(crate) fn enter()->Result<Self,String>{
+        WINDOWS_CONTROL.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire)
+            .map_err(|_|"windows_control_already_owned")?;
+        Ok(Self(()))
+    }
+}
+#[cfg(windows)]
+impl Drop for WindowsControlScope {
+    fn drop(&mut self){WINDOWS_CONTROL.store(false,Ordering::Release);}
+}
+
 // Local operator opt-in selects the protocol; backend authorization remains mandatory.
 pub fn enabled()->bool {
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
@@ -19,7 +38,9 @@ pub fn enabled()->bool {
                 && m.len()==8 && fs::read(path).is_ok_and(|b|b.as_slice()==b"enabled\\n")
         })
     }
-    #[cfg(not(all(target_os="linux",target_arch="x86_64")))]
+    #[cfg(windows)]
+    {WINDOWS_CONTROL.load(Ordering::Acquire)}
+    #[cfg(not(any(windows,all(target_os="linux",target_arch="x86_64"))))]
     {false}
 }
 // Independent control trust anchor is a release input, not the model
@@ -30,7 +51,7 @@ fn controlled_retrieval_profile_v190(a:&BoundAssignment)->bool{
     let t=a.task();
     let Some(c)=t.tool_contract.as_ref() else{return true;};
     let Some(p)=c.node_owned_retrieval_v1.as_ref() else{return false;};
-    a.binding().model_id=="gizinfer:qwen4-35b-a3b-nv4"
+    !cfg!(windows) && a.binding().model_id=="gizinfer:qwen4-35b-a3b-nv4"
         &&c.version.as_deref()==Some("node-tool-policy-v1")&&c.stage.as_deref()==Some("required")
         &&c.initial_search.is_none()&&c.initial_query.is_none()
         &&p.version=="node-owned-retrieval-v1"&&p.attempt_version==Some(a.binding().attempt_version)

@@ -1,4 +1,4 @@
-#[cfg(target_os="linux")]
+#[cfg(any(target_os="linux",windows))]
 #[path="node_service_engine_v190.rs"]
 mod engine_v190;
 
@@ -1046,7 +1046,7 @@ fn model_recommendation_payload_v1(state: &NodeState) -> Value {
     let backend = state.acceleration.backend.to_ascii_lowercase();
     let macos = state.platform.os.eq_ignore_ascii_case("macos");
 
-    json!({
+    let payload=json!({
         "nodeType": "laptop-node",
         "platform": state.platform.os,
         "architecture": state.platform.architecture,
@@ -1086,7 +1086,20 @@ fn model_recommendation_payload_v1(state: &NodeState) -> Value {
                     0
                 }
             }
-    })
+    });
+    #[cfg(windows)]
+    {
+        let mut payload=payload;
+        if let Some(hint)=crate::runtime::windows_giz_v190::detect().and_then(|c|c.hint()){
+            println!("WINDOWS_GIZ_CANDIDATE={}",hint["quantization"]);
+            payload["windowsGizInferCandidateV190"]=hint;
+            payload["supportsSignedEngineProfilesV190"]=json!(
+                crate::core::controlled_execution_v1::enabled());
+        }
+        payload
+    }
+    #[cfg(not(windows))]
+    {payload}
 }
 
 fn sync_recommended_model_pack_v171(
@@ -2675,9 +2688,9 @@ fn compatible_runtime_registry_v190(
             &&m.capacity_status==crate::core::capacity::CapacityStatus::Certified)
         .all(|m|{
             let old=previous.payload.engine_profiles_v190.iter()
-                .find(|p|p.selected_model==m.selected_model);
+                .find(|p|p.selected_model==m.selected_model&&p.for_this_host());
             let new=fresh.payload.engine_profiles_v190.iter()
-                .find(|p|p.selected_model==m.selected_model);
+                .find(|p|p.selected_model==m.selected_model&&p.for_this_host());
             old==new&&new.is_some_and(|p|
                 p.engine==m.runtime&&p.artifact_id==m.model_id
                 &&p.capability==m.capability
@@ -2955,7 +2968,7 @@ fn controlled_periodic_model_upgrade_v1(
     }
     let recommendation=fetch_model_recommendation_v1(
         "https://api.edgeswarm.io",&model_recommendation_payload_v1(state))?;
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os="linux",windows))]
     if matches!(recommendation.runtime.as_str(),"zinc"|"gizinfer"){
         let p=provisioning::approved_engine_profile_v190(&recommendation,&fresh)?;
         p.require_production_v190()?;
@@ -2965,7 +2978,7 @@ fn controlled_periodic_model_upgrade_v1(
         return Ok(upgrade);
     }
     let returning_from_engine=fresh.payload.engine_profiles_v190.iter()
-        .any(|p|p.selected_model==current);
+        .any(|p|p.selected_model==current&&p.for_this_host());
     let (target,package)=if returning_from_engine{
         provisioning::select_legacy_return_target_v190(
             &recommendation,&fresh,state)?
@@ -3001,13 +3014,13 @@ fn execute_controlled_model_refresh_v1(
     let payload=model_recommendation_payload_v1(state);
     let recommendation=m.run(|_|fetch_model_recommendation_v1(
         "https://api.edgeswarm.io",&payload))?;
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os="linux",windows))]
     if matches!(recommendation.runtime.as_str(),"zinc"|"gizinfer"){
         return engine_v190::refresh(m,journal,state,current,managed,local,
             &signed,&recommendation);
     }
     let returning_from_engine=signed.payload.engine_profiles_v190.iter()
-        .any(|p|p.selected_model==current);
+        .any(|p|p.selected_model==current&&p.for_this_host());
     let (target,package)=if returning_from_engine{
         provisioning::select_legacy_return_target_v190(
             &recommendation,&signed,state)?
@@ -3018,7 +3031,7 @@ fn execute_controlled_model_refresh_v1(
     let selected=target.selected_model.clone();
     registry::install_verified_model_registry_v171(signed.clone());
     let prior_identity=m.run(|_|{
-        #[cfg(target_os="linux")]
+        #[cfg(any(target_os="linux",windows))]
         if let Some(old)=engine_v190::profile(&signed,current){
             return engine_v190::identity(old,state);
         }
@@ -3547,6 +3560,10 @@ pub fn run_node_service(
     }
 
     println!("WALLET_UNLOCKED=true");
+    #[cfg(windows)]
+    let _windows_control=engine_v190::windows_control_scope(
+        &state,&stop,&hardware,&public_wallet.wallet_address.to_ascii_lowercase(),
+        private_key.as_str(),&auth.access_token)?;
     let control_session_v1 = if crate::core::controlled_execution_v1::enabled() {
         use crate::core::node_control_client_v1::{ControlClient,ControlStore};
         let signer=crate::core::controlled_execution_v1::approved_control_signer()
@@ -3930,9 +3947,9 @@ pub fn run_node_service(
     let mut last_control_report_revision_v1:Option<u64>=None;
     let mut next_control_start_v1=Instant::now();
     let mut next_auto_resume_v1=Instant::now();
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os="linux",windows))]
     let mut engine_recovery_suppressed_v190=false;
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os="linux",windows))]
     let mut next_engine_approval_v190=Instant::now();
     let maintenance_journal_v1=if control_session_v1.is_some(){
         Some(crate::core::idle_provisioning_v1::JournalStore::open(
@@ -3942,7 +3959,7 @@ pub fn run_node_service(
 
 
 
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os="linux",windows))]
     macro_rules! withdraw_engine_v190 {
         () => {{
             engine_recovery_suppressed_v190=true;
@@ -4014,7 +4031,7 @@ pub fn run_node_service(
                 Err(error_v1) => Some(error_v1),
             };
             if let Some(reason_v1) = failure_v1 {
-                #[cfg(target_os="linux")]
+                #[cfg(any(target_os="linux",windows))]
                 if control_session_v1.is_some()
                     &&queued_claimed_tasks_v1.is_empty()
                     &&matches!(active_runtime.as_deref(),Some("zinc"|"gizinfer")){
@@ -4123,7 +4140,7 @@ pub fn run_node_service(
                             base_heartbeat=activated.heartbeat;
                             _managed_llama=Some(activated.runtime);
                             llama=Some(activated.local);
-                            #[cfg(target_os="linux")]
+                            #[cfg(any(target_os="linux",windows))]
                             {engine_recovery_suppressed_v190=false;}
                             println!("SIGNED_MODEL_REFRESH=PASS");
                         }
@@ -4155,7 +4172,7 @@ pub fn run_node_service(
                             || !compatible_runtime_registry_v190(&previous,&registry,&state.models){
                             return Err("controlled_registry_recertification_required".into());
                         }
-                        #[cfg(target_os="linux")]
+                        #[cfg(any(target_os="linux",windows))]
                         if !restart&&!recover_completed&&!engine_recovery_suppressed_v190{
                             if let Some(r)=durable.as_ref().filter(|r|
                                 r.stage==Stage::Activated
@@ -4164,7 +4181,7 @@ pub fn run_node_service(
                             }
                         }
                         let selected=selected.ok_or("controlled_certified_model_missing")?;
-                        #[cfg(target_os="linux")]
+                        #[cfg(any(target_os="linux",windows))]
                         if engine_v190::profile(&registry,&selected).is_some(){
                             let expected=fresh.as_ref().ok_or("control_snapshot_missing")?
                                 .snapshot.clone();
@@ -4338,7 +4355,7 @@ pub fn run_node_service(
                         }
                         Err(_)=>{
                             println!("CONTROLLED_RUNTIME_RECOVERY=DEFERRED");
-                            #[cfg(target_os="linux")]
+                            #[cfg(any(target_os="linux",windows))]
                             if plan==Plan::StartApprovedWorker
                                 &&!engine_recovery_suppressed_v190
                                 &&(matches!(active_runtime.as_deref(),Some("zinc"|"gizinfer"))
@@ -4373,7 +4390,7 @@ pub fn run_node_service(
                     }
                 }
 
-                #[cfg(target_os="linux")]
+                #[cfg(any(target_os="linux",windows))]
                 if plan.allows_new_work()
                     &&matches!(active_runtime.as_deref(),Some("zinc"|"gizinfer")){
                     let refresh=Instant::now()>=next_engine_approval_v190;
@@ -5484,7 +5501,7 @@ pub fn run_node_service(
                 .push(task_id_v1);
         }
 
-        #[cfg(target_os="linux")]
+        #[cfg(any(target_os="linux",windows))]
         let mut engine_task_failed_v190=false;
         while !active_worker_ids_v1.is_empty() {
             let completion=if control_session_v1.is_some(){
@@ -5499,7 +5516,7 @@ pub fn run_node_service(
                     .map_err(|_|"task_worker_completion_channel_closed".to_string())?)
             };
             if let Some((completed_task_id_v1,completed_outcome_v1))=completion{
-            #[cfg(target_os="linux")]
+            #[cfg(any(target_os="linux",windows))]
             if completed_outcome_v1.is_err()
                 &&matches!(active_runtime.as_deref(),Some("zinc"|"gizinfer")){
                 engine_task_failed_v190=true;
@@ -6189,7 +6206,7 @@ pub fn run_node_service(
 
         if let Some((client,store))=control_session_v1.as_ref(){
             use crate::core::node_control_v1::{LocalIntent,Mode};
-            #[cfg(target_os="linux")]
+            #[cfg(any(target_os="linux",windows))]
             if matches!(active_runtime.as_deref(),Some("zinc"|"gizinfer")){
                 if engine_task_failed_v190{
                     withdraw_engine_v190!();

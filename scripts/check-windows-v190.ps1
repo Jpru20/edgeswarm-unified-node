@@ -120,10 +120,15 @@ try {
     $base = @('--locked','--manifest-path','src-tauri/Cargo.toml','--no-default-features')
     Invoke-SwarmStage 'RUST' 'cargo.exe' (@('test') + $base + @('--lib')) @(
         'test result: ok.', 'tier_auto_3b_prefers_lfm3_v171 ... ok',
+        'windows_35b_boundaries_and_preference ... ok',
+        'windows_35b_capacity_never_grants_approval ... ok',
+        'windows_35b_device_mapping_and_gpu_evidence ... ok',
         'lfm3_keeps_full_native_context_and_unrestricted_thinking ... ok',
         'requested_schema_reaches_local_http_with_both_transports_and_budgets ... ok')
     Invoke-SwarmStage 'HELPERS' 'cargo.exe' (@('check') + $base + @('--features','release-helper-common,release-helper-windows','--bin','edgeswarm-node-headless','--bin','edgeswarm-node-supervisor','--bin','edgeswarm-updater-runner'))
     $probe = @('run') + $base + @('--features','dev-tools','--bin','swarm-runtime-probe','--')
+    Invoke-SwarmStage 'ELIGIBILITY' 'cargo.exe' ($probe + '--windows-eligibility') @('WINDOWS_35B_CANDIDATE=','HARDWARE_ONLY=YES')
+    (Select-String -LiteralPath (Join-Path $Work 'ELIGIBILITY.out.log') -Pattern '^WINDOWS_35B_CANDIDATE=').Line | Write-Host
     Invoke-SwarmStage 'LOCAL_STREAM_AND_RESTART' 'cargo.exe' ($probe + '--selftest') @('MANAGED_MOCK_RUNTIME=PASS','SIGNED_RESTART_AND_RESUME=PASS','PRODUCTION_RUNTIME_OWNER_RESTART=PASS')
     Invoke-SwarmStage 'LOCAL_CRASH_RECOVERY' 'cargo.exe' ($probe + '--a5-crash-selftest') @('A5_PROCESS_CRASH_RECOVERY=PASS')
     Invoke-SwarmStage 'DEPENDENCIES' $env:ComSpec @('/d','/c','npm.cmd','ci','--no-audit','--no-fund')

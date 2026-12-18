@@ -1256,9 +1256,17 @@ pub(crate) fn approved_engine_profile_v190<'a>(
     let profile=registry.payload.engine_profiles_v190.iter()
         .find(|p|p.selected_model==rec.model_id
             &&p.engine==rec.runtime
-            &&rec.capability.as_deref()==Some(p.capability.as_str()))
+            &&rec.capability.as_deref()==Some(p.capability.as_str())
+            &&p.for_this_host())
         .ok_or("recommended_engine_profile_not_signed")?;
     profile.validate()?;
+    #[cfg(windows)]
+    {
+        profile.require_production_v190()?;
+        if (rec.level!=0 && rec.level!=5) || !rec.files.is_empty() {
+            return Err("windows_engine_recommendation_mismatch".into());
+        }
+    }
     Ok(profile)
 }
 
@@ -1288,16 +1296,37 @@ fn private_engine_directory_v190(path:&Path)->Result<(),String>{
     Ok(())
 }
 
-#[cfg(target_os="linux")]
+#[cfg(windows)]
+fn private_engine_directory_v190(path:&Path)->Result<(),String>{
+    use std::os::windows::fs::MetadataExt;
+    match fs::create_dir(path){
+        Ok(())=>{},
+        Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
+        Err(e)=>return Err(e.to_string()),
+    }
+    let meta=fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+    // Reject junctions, mount points and symlinks, including dangling links.
+    if !meta.is_dir()||meta.file_attributes()&0x400!=0{
+        return Err("engine_package_directory_invalid".into());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os="linux",windows))]
 pub(crate) fn stage_engine_pack_v190(
     rec:&ModelRecommendationV1,
     registry:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
     cancel:Arc<AtomicBool>,
 )->Result<PathBuf,String>{
+    #[cfg(target_os="linux")]
     use std::os::unix::fs::PermissionsExt;
     let guard=DownloadGuardV1(Some(cancel));
     guard.check()?;
     let profile=approved_engine_profile_v190(rec,registry)?;
+    #[cfg(windows)]
+    if !crate::core::controlled_execution_v1::enabled(){
+        return Err("windows_engine_control_required".into());
+    }
     profile.require_resources()?;
     fs::create_dir_all(model_root_v1()).map_err(|e|e.to_string())?;
     let payload=engine_pack_root_v190(profile)?;
@@ -1307,9 +1336,10 @@ pub(crate) fn stage_engine_pack_v190(
     private_engine_directory_v190(&payload)?;
 
     let lockpath=pack.join("download.lock");
-    if lockpath.exists()&&!fs::symlink_metadata(&lockpath)
-        .map_err(|e|e.to_string())?.file_type().is_file(){
-        return Err("engine_package_lock_invalid".into());
+    match fs::symlink_metadata(&lockpath){
+        Ok(meta) if meta.file_type().is_file()=>{},
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+        _=>return Err("engine_package_lock_invalid".into()),
     }
     let lock=OpenOptions::new().read(true).write(true).create(true)
         .open(lockpath).map_err(|e|e.to_string())?;
@@ -1382,6 +1412,7 @@ pub(crate) fn stage_engine_pack_v190(
             return Err("engine_download_size_mismatch".into());
         }
         guard.check()?;
+        #[cfg(target_os="linux")]
         fs::set_permissions(&source,fs::Permissions::from_mode(
             if f.executable{0o500}else{0o400})).map_err(|e|e.to_string())?;
         fs::hard_link(&source,&dest).map_err(|_|"engine_publish_no_replace_failed")?;

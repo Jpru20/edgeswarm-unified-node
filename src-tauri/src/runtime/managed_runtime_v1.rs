@@ -17,7 +17,7 @@ pub enum ManagedRuntimeV1 {
 }
 
 impl ManagedRuntimeV1 {
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os="linux",windows))]
     pub(crate) fn start_approved_engine_v190(
         rec:&crate::core::model_provisioning::ModelRecommendationV1,
         registry:&crate::core::signed_model_registry::VerifiedSignedModelRegistryV1,
@@ -33,6 +33,10 @@ impl ManagedRuntimeV1 {
         };
         check()?;
         let profile=provisioning::approved_engine_profile_v190(rec,registry)?;
+        #[cfg(windows)]
+        if !crate::core::controlled_execution_v1::enabled(){
+            return Err("windows_engine_control_required".into());
+        }
         let engine=profile.validate()?;
         profile.require_resources()?;
         let root=provisioning::engine_pack_root_v190(profile)?;
@@ -49,12 +53,16 @@ impl ManagedRuntimeV1 {
                         .ok_or("zinc_experts_missing")?),
                 }),
             Engine::GizInfer=>(
-                root.join(".giz/bin/giz"),
+                root.join(profile.launcher()),
                 CandidateModel::GizInfer{
                     directory:root.join(&profile.model_path),
                 }),
             _=>return Err("engine_profile_invalid".into()),
         };
+        #[cfg(windows)]
+        let plan=super::windows_giz_v190::launch(
+            LaunchInputs{executable,home:root,model},profile,port,threads)?;
+        #[cfg(target_os="linux")]
         let plan=super::multi_runtime_v1::linux_candidate_launch_v190(
             LaunchInputs{executable,home:root,model},
             port,profile.context_tokens,threads)
@@ -63,7 +71,7 @@ impl ManagedRuntimeV1 {
         provisioning::approved_engine_profile_v190(rec,registry)?;
         profile.require_resources()?;
         let mut runtime=Self::start_candidate_owned_v190(
-            engine,plan,std::time::Duration::from_secs(300),check)?;
+            engine,plan,std::time::Duration::from_secs(300),check,profile)?;
         match &mut runtime{
             Self::Zinc(r)|Self::GizInfer(r)=>{
                 r.limits_v190=Some((profile.context_tokens,profile.max_output_tokens));
@@ -98,12 +106,13 @@ impl ManagedRuntimeV1 {
         engine:Engine,plan:super::multi_runtime_v1::LaunchPlan,
         timeout:std::time::Duration,
         check:impl FnMut()->Result<(),String>,
+        profile:&super::engine_profile_v190::EngineProfileV190,
     )->Result<Self,String>{
         if engine==Engine::LlamaCpp ||
             plan.protocol!=super::multi_runtime_v1::protocol(engine){
             return Err("candidate_runtime_identity_mismatch".into());
         }
-        let r=candidate::ManagedCandidate::start_guarded_v190(plan,timeout,check)?;
+        let r=candidate::ManagedCandidate::start_guarded_v190(plan,timeout,check,Some(profile))?;
         match engine{
             Engine::Zinc=>Ok(Self::Zinc(r)),
             Engine::GizInfer=>Ok(Self::GizInfer(r)),
