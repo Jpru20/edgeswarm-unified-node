@@ -32,10 +32,20 @@ if ($Head -ne $ExpectedCommit) {
 }
 
 $Dirty = @(git status --porcelain --untracked-files=no)
-
+if ($LASTEXITCODE -ne 0) { throw 'release_worktree_status_unavailable' }
 if ($Dirty.Count -gt 0) {
     throw 'release_worktree_not_clean'
 }
+# hooks.nsh runs this on machines that need the VC++ runtime. A resource
+# map replaces the platform array, so the file must also be in the map.
+$RedistPath = 'src-tauri/resources/windows/vc_redist.x64.exe'
+$RedistSource = Join-Path $Repo $RedistPath
+if (!(Test-Path -LiteralPath $RedistSource -PathType Leaf)) { throw 'windows_vc_redist_missing' }
+$RedistBlob = & git rev-parse "HEAD:$RedistPath"
+if ($LASTEXITCODE -ne 0 -or !$RedistBlob) { throw 'windows_vc_redist_not_tracked' }
+$LocalBlob = & git hash-object --no-filters -- $RedistSource
+if ($LASTEXITCODE -ne 0 -or $LocalBlob -ne $RedistBlob) { throw 'windows_vc_redist_mismatch' }
+Write-Host 'WINDOWS_VC_REDIST_SOURCE=PASS'
 $env:EDGESWARM_DEFAULT_SUPABASE_URL = $Url
 $env:EDGESWARM_DEFAULT_SUPABASE_ANON_KEY = $Key
 Remove-Item Env:SUPABASE_URL -ErrorAction SilentlyContinue
@@ -44,6 +54,7 @@ Remove-Item Env:EDGESWARM_SUPABASE_URL -ErrorAction SilentlyContinue
 Remove-Item Env:EDGESWARM_SUPABASE_ANON_KEY -ErrorAction SilentlyContinue
 if ([string]::IsNullOrWhiteSpace($TargetDir)) { $Short = (git rev-parse --short=7 HEAD).Trim(); $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'; $TargetDir = Join-Path $env:USERPROFILE "edgeswarm-release-build-$Short-$Stamp" }
 New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+$TargetDir = (Get-Item -LiteralPath $TargetDir).FullName
 $env:CARGO_TARGET_DIR = $TargetDir
 # WINDOWS_FRONTEND_DEPENDENCY_BOOTSTRAP_V1
 Write-Host 'WINDOWS_FRONTEND_DEPENDENCY_BOOTSTRAP=START'
@@ -189,6 +200,7 @@ if ($TargetTriple -ne "x86_64-pc-windows-msvc") {
 }
 
 & cargo build `
+    --locked `
     --manifest-path (Join-Path $Repo "src-tauri\Cargo.toml") `
     --release `
     --no-default-features `
@@ -251,6 +263,7 @@ $TaskScriptJson =
     ($TaskScriptSource -replace '\\','/')
 
 $Resources = @{}
+$Resources[($RedistSource -replace '\\','/')] = "resources/windows/vc_redist.x64.exe"
 $Resources[$SourceJson] = "runtime/current/"
 
 $Resources[$CudaSourceJson] =
@@ -261,7 +274,7 @@ $Resources[$VulkanSourceJson] =
 
 if ($EnableLoraTraining) {
     $TrainingSourceJson =
-        ($TrainingRuntimeSource -replace '\','/') +
+        ($TrainingRuntimeSource -replace '\\','/') +
         '/*'
 
     $Resources[$TrainingSourceJson] =
@@ -271,14 +284,13 @@ if ($EnableLoraTraining) {
 $Resources[$TaskScriptJson] =
     "resources/windows/supervisor-task.ps1"
 
-@{
+$BundleConfig = @{
     bundle = @{
         externalBin = $ExternalBin
         resources = $Resources
     }
-} |
-    ConvertTo-Json -Depth 8 |
-    Set-Content $RuntimeConfig
+} | ConvertTo-Json -Depth 8
+[IO.File]::WriteAllText($RuntimeConfig, $BundleConfig, [Text.UTF8Encoding]::new($false))
 
 Write-Host "WINDOWS_EXTERNAL_BIN_COUNT=$($ExternalBin.Count)"
 Write-Host "WINDOWS_SUPERVISOR_TASK_STAGED=PASS"
@@ -313,9 +325,39 @@ if ($LASTEXITCODE -ne 0) { throw "swarm_brand_icon_generation_failed_$LASTEXITCO
 npm.cmd run tauri build -- --config $RuntimeConfig
 if ($LASTEXITCODE -ne 0) { throw "tauri_build_failed_$LASTEXITCODE" }
 $Exe = Join-Path $TargetDir 'release\edgeswarm-unified-node.exe'
-$Msi = Get-ChildItem (Join-Path $TargetDir 'release\bundle\msi') -Filter '*.msi' | Select-Object -First 1
-$Nsis = Get-ChildItem (Join-Path $TargetDir 'release\bundle\nsis') -Filter '*.exe' | Select-Object -First 1
-if (!(Test-Path $Exe) -or !$Msi -or !$Nsis) { throw 'release_artifact_missing' }
+$MsiFiles = @(Get-ChildItem -LiteralPath (Join-Path $TargetDir 'release\bundle\msi') -Filter '*.msi' -File)
+$NsisFiles = @(Get-ChildItem -LiteralPath (Join-Path $TargetDir 'release\bundle\nsis') -Filter '*.exe' -File)
+if (!(Test-Path -LiteralPath $Exe -PathType Leaf) -or !$MsiFiles -or !$NsisFiles) { throw 'release_artifact_missing' }
+if ($MsiFiles.Count -ne 1 -or $NsisFiles.Count -ne 1) { throw 'ambiguous_release_artifacts_use_fresh_target' }
+$Msi = $MsiFiles[0]
+$Nsis = $NsisFiles[0]
+$BinaryText = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($Exe))
+if (!$BinaryText.Contains($Url)) { throw 'compiled_supabase_url_not_found' }
+if (!$BinaryText.Contains($Key)) { throw 'compiled_supabase_anon_key_not_found' }
+Write-Host 'COMPILED_CONFIG_VERIFIED=PASS'
+& (Join-Path $PSScriptRoot 'verify-windows-msi-payload.ps1') -Msi $Msi.FullName -TargetDir $TargetDir
+
+# The updater consumes the NSIS file itself. Verify its detached signature
+# against the app's public key before writing the release manifest.
+$Detached = "$($Nsis.FullName).sig"
+if (!(Test-Path -LiteralPath $Detached -PathType Leaf)) { throw 'windows_updater_signature_missing' }
+& cargo run --locked --manifest-path (Join-Path $Repo 'src-tauri\Cargo.toml') `
+    --release --no-default-features --features dev-tools --bin desktop-artifact-check -- $Nsis.FullName
+if ($LASTEXITCODE -ne 0) { throw 'windows_updater_signature_invalid' }
+Write-Host 'WINDOWS_UPDATER_SIGNATURE_VERIFIED=PASS'
+$Checksums = foreach ($File in @($Exe,$Msi.FullName,$Nsis.FullName,$Detached)) {
+    $Item = Get-Item -LiteralPath $File
+    $Hash = (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "ARTIFACT=$($Item.FullName)"
+    Write-Host "BYTES=$($Item.Length)"
+    Write-Host "SHA256=$Hash"
+    if ($File -ne $Detached) {
+        Write-Host "SIGNATURE=$((Get-AuthenticodeSignature -LiteralPath $File).Status)"
+    }
+    $Relative = $Item.FullName.Substring($ReleaseDir.Length + 1).Replace('\','/')
+    "$Hash  $Relative"
+}
+[IO.File]::WriteAllLines((Join-Path $ReleaseDir 'SHA256SUMS'), [string[]]$Checksums, [Text.UTF8Encoding]::new($false))
 
 # WINDOWS_PUBLIC_INSTALLER_POLICY_V16
 #
@@ -327,6 +369,9 @@ $PublicReleaseManifest =
 
 @{
     platform = "windows-x64"
+    sourceCommit = $Head
+    updaterSignaturePath = $Detached
+    checksumsPath = (Join-Path $ReleaseDir 'SHA256SUMS')
     publicInstallerKind = "nsis"
     publicInstallerPath = $Nsis.FullName
     msiPublicRelease = $false
@@ -340,10 +385,4 @@ Write-Host "PUBLIC_WINDOWS_INSTALLER_KIND=NSIS"
 Write-Host "PUBLIC_WINDOWS_INSTALLER=$($Nsis.FullName)"
 Write-Host "MSI_PUBLIC_RELEASE=false"
 Write-Host "WINDOWS_RELEASE_POLICY_MANIFEST=$PublicReleaseManifest"
-$BinaryText = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($Exe))
-if (!$BinaryText.Contains($Url)) { throw 'compiled_supabase_url_not_found' }
-if (!$BinaryText.Contains($Key)) { throw 'compiled_supabase_anon_key_not_found' }
-Write-Host 'COMPILED_CONFIG_VERIFIED=PASS'
-& (Join-Path $PSScriptRoot 'verify-windows-msi-payload.ps1') -Msi $Msi.FullName -TargetDir $TargetDir
-foreach ($File in @($Exe,$Msi.FullName,$Nsis.FullName)) { $Item = Get-Item $File; $Hash = (Get-FileHash $File -Algorithm SHA256).Hash; $Sig = (Get-AuthenticodeSignature $File).Status; Write-Host "ARTIFACT=$($Item.FullName)"; Write-Host "BYTES=$($Item.Length)"; Write-Host "SHA256=$Hash"; Write-Host "SIGNATURE=$Sig" }
 Write-Host 'RELEASE_BUILD_COMPLETE=PASS'

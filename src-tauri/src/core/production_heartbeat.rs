@@ -300,6 +300,9 @@ pub struct ProductionHeartbeatMetadataV1 {
     pub runtime_context_v176: Option<serde_json::Value>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub resident_pool_v1: Option<serde_json::Value>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub update_lifecycle: Option<ProductionUpdateLifecycleV1>,
 
     pub model_capacity_v1: Vec<ProductionModelCapacityV1>,
@@ -939,6 +942,7 @@ impl ProductionHeartbeatV1 {
                     true,
                 dynamic_funding_v176: None,
                 runtime_context_v176: None,
+                resident_pool_v1: None,
 
                 update_lifecycle,
 

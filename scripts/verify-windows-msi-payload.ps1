@@ -6,8 +6,29 @@ Remove-Item $Audit -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Path $Audit | Out-Null
 $P = Start-Process msiexec.exe -ArgumentList "/a `"$Msi`" TARGETDIR=`"$Audit`" /qn" -Wait -PassThru
 if ($P.ExitCode -ne 0) { throw "msi_extract_failed_$($P.ExitCode)" }
-$Payload = Get-ChildItem $Audit -Recurse -Filter 'edgeswarm-unified-node.exe' -File | Select-Object -First 1
-if (!$Payload) { throw 'msi_payload_exe_missing' }
+$Apps = @(Get-ChildItem -LiteralPath $Audit -Recurse -File -Filter 'edgeswarm-unified-node.exe')
+if ($Apps.Count -ne 1) { throw 'msi_payload_exe_missing_or_ambiguous' }
+$Payload = $Apps[0]
+# Check both exact placement and content. A helper in the wrong directory
+# cannot be used by the installer even when a recursive name search finds it.
+$ExpectedFiles = [ordered]@{}
+foreach ($Name in @('edgeswarm-unified-node.exe','edgeswarm-node-headless.exe',
+                    'edgeswarm-node-supervisor.exe','edgeswarm-updater-runner.exe')) {
+    $ExpectedFiles[$Name] = Join-Path $TargetDir "release\$Name"
+}
+$ExpectedFiles['resources\windows\supervisor-task.ps1'] = Join-Path $PSScriptRoot '..\src-tauri\windows\supervisor-task.ps1'
+$ExpectedFiles['resources\windows\vc_redist.x64.exe'] = Join-Path $PSScriptRoot '..\src-tauri\resources\windows\vc_redist.x64.exe'
+foreach ($Relative in $ExpectedFiles.Keys) {
+    $Name = Split-Path $Relative -Leaf
+    $Found = @(Get-ChildItem -LiteralPath $Audit -Recurse -File -Filter $Name)
+    if ($Found.Count -ne 1 -or $Found[0].FullName -ne (Join-Path $Payload.DirectoryName $Relative)) {
+        throw "msi_payload_location_invalid_$Name"
+    }
+    $ExpectedHash = (Get-FileHash -LiteralPath $ExpectedFiles[$Relative] -Algorithm SHA256).Hash
+    $ActualHash = (Get-FileHash -LiteralPath $Found[0].FullName -Algorithm SHA256).Hash
+    if (!$ExpectedHash -or $ActualHash -ne $ExpectedHash) { throw "msi_payload_content_mismatch_$Name" }
+    Write-Host "MSI_FILE_VERIFIED=$Name SHA256=$ActualHash"
+}
 $Url = [string]$env:EDGESWARM_DEFAULT_SUPABASE_URL
 $Key = [string]$env:EDGESWARM_DEFAULT_SUPABASE_ANON_KEY
 if ([string]::IsNullOrWhiteSpace($Url) -or [string]::IsNullOrWhiteSpace($Key)) { throw 'compiled_config_env_missing_for_payload_check' }
@@ -37,22 +58,10 @@ if ([string]::IsNullOrWhiteSpace($ExpectedLlama)) {
 }
 
 $ExpectedLlama = $ExpectedLlama.ToLower()
-$Llama =
-    Get-ChildItem $Audit -Recurse -Filter "llama-server.exe" -File |
-    Where-Object {
-        $_.FullName -match "runtime\\current\\llama-server\.exe$"
-    } |
-    Select-Object -First 1
-
-if (!$Llama) { throw "msi_payload_llama_server_missing" }
-
+$Llama = Get-Item -LiteralPath (Join-Path $Payload.DirectoryName 'runtime/current/llama-server.exe')
 $LlamaHash = (Get-FileHash $Llama.FullName -Algorithm SHA256).Hash.ToLower()
 if ($LlamaHash -ne $ExpectedLlama) {
     throw "msi_payload_llama_sha_mismatch"
-}
-
-if ($Llama.FullName -notmatch "runtime\\current\\llama-server\.exe$") {
-    throw "msi_payload_llama_path_invalid"
 }
 
 Write-Host "MSI_LLAMA_RUNTIME_PATH=$($Llama.FullName)"
@@ -60,39 +69,15 @@ Write-Host "MSI_LLAMA_RUNTIME_SHA256=$LlamaHash"
 Write-Host "MSI_BUNDLED_LLAMA_RUNTIME=PASS"
 
 # WINDOWS_ACCELERATED_RUNTIME_PAYLOAD_VERIFY_V2
-$CudaServer =
-    Get-ChildItem $Audit -Recurse -Filter "llama-server.exe" -File |
-    Where-Object {
-        $_.FullName -match "resources\\runtime\\cuda\\current\\llama-server\.exe$"
-    } |
-    Select-Object -First 1
-
-$CudaBackend =
-    Get-ChildItem $Audit -Recurse -Filter "ggml-cuda.dll" -File |
-    Select-Object -First 1
-
-$CudaBlas =
-    Get-ChildItem $Audit -Recurse -Filter "cublas64_12.dll" -File |
-    Select-Object -First 1
-
-$CudaBlasLt =
-    Get-ChildItem $Audit -Recurse -Filter "cublasLt64_12.dll" -File |
-    Select-Object -First 1
-
-$CudaRuntime =
-    Get-ChildItem $Audit -Recurse -Filter "cudart64_12.dll" -File |
-    Select-Object -First 1
-
-$VulkanServer =
-    Get-ChildItem $Audit -Recurse -Filter "llama-server.exe" -File |
-    Where-Object {
-        $_.FullName -match "resources\\runtime\\vulkan\\current\\llama-server\.exe$"
-    } |
-    Select-Object -First 1
-
-$VulkanBackend =
-    Get-ChildItem $Audit -Recurse -Filter "ggml-vulkan.dll" -File |
-    Select-Object -First 1
+$CudaDir = Join-Path $Payload.DirectoryName 'resources/runtime/cuda/current'
+$VulkanDir = Join-Path $Payload.DirectoryName 'resources/runtime/vulkan/current'
+$CudaServer = Get-Item -LiteralPath (Join-Path $CudaDir 'llama-server.exe')
+$CudaBackend = Get-Item -LiteralPath (Join-Path $CudaDir 'ggml-cuda.dll')
+$CudaBlas = Get-Item -LiteralPath (Join-Path $CudaDir 'cublas64_12.dll')
+$CudaBlasLt = Get-Item -LiteralPath (Join-Path $CudaDir 'cublasLt64_12.dll')
+$CudaRuntime = Get-Item -LiteralPath (Join-Path $CudaDir 'cudart64_12.dll')
+$VulkanServer = Get-Item -LiteralPath (Join-Path $VulkanDir 'llama-server.exe')
+$VulkanBackend = Get-Item -LiteralPath (Join-Path $VulkanDir 'ggml-vulkan.dll')
 
 if (!$CudaServer) { throw "msi_payload_cuda_llama_server_missing" }
 if (!$CudaBackend) { throw "msi_payload_ggml_cuda_missing" }
@@ -134,48 +119,13 @@ if ($RuntimeManifest.targets.'windows-x64'.fundingRuntimeRevision -eq 'windows-b
     }
 }
 
-
-
-# WINDOWS_BACKGROUND_HELPER_PAYLOAD_V1
-$Headless = Get-ChildItem $Audit -Recurse `
-    -Filter 'edgeswarm-node-headless.exe' |
-    Select-Object -First 1
-
-$Supervisor = Get-ChildItem $Audit -Recurse `
-    -Filter 'edgeswarm-node-supervisor.exe' |
-    Select-Object -First 1
-
-$TaskScript = Get-ChildItem $Audit -Recurse `
-    -Filter 'supervisor-task.ps1' |
-    Select-Object -First 1
-
-if (!$Headless) {
-    throw 'msi_payload_headless_missing'
-}
-
-if (!$Supervisor) {
-    throw 'msi_payload_supervisor_missing'
-}
-
-if (!$TaskScript) {
-    throw 'msi_payload_supervisor_task_script_missing'
-}
-
-Write-Host "MSI_HEADLESS_PATH=$($Headless.FullName)"
-Write-Host "MSI_SUPERVISOR_PATH=$($Supervisor.FullName)"
-Write-Host "MSI_SUPERVISOR_TASK_PATH=$($TaskScript.FullName)"
+# These files have already passed placement and SHA-256 checks above.
+Write-Host "MSI_HEADLESS_PATH=$(Join-Path $Payload.DirectoryName 'edgeswarm-node-headless.exe')"
+Write-Host "MSI_SUPERVISOR_PATH=$(Join-Path $Payload.DirectoryName 'edgeswarm-node-supervisor.exe')"
+Write-Host "MSI_SUPERVISOR_TASK_PATH=$(Join-Path $Payload.DirectoryName 'resources/windows/supervisor-task.ps1')"
+Write-Host "MSI_UPDATER_RUNNER_PATH=$(Join-Path $Payload.DirectoryName 'edgeswarm-updater-runner.exe')"
 Write-Host 'MSI_HEADLESS_PAYLOAD=PASS'
 Write-Host 'MSI_SUPERVISOR_PAYLOAD=PASS'
 Write-Host 'MSI_SUPERVISOR_TASK_PAYLOAD=PASS'
-
-# WINDOWS_UPDATER_RUNNER_PAYLOAD_V1
-$UpdaterRunner = Get-ChildItem $Audit -Recurse `
-    -Filter 'edgeswarm-updater-runner.exe' |
-    Select-Object -First 1
-
-if (!$UpdaterRunner) {
-    throw 'msi_payload_updater_runner_missing'
-}
-
-Write-Host "MSI_UPDATER_RUNNER_PATH=$($UpdaterRunner.FullName)"
 Write-Host 'MSI_UPDATER_RUNNER_PAYLOAD=PASS'
+Write-Host 'MSI_VC_REDIST_PAYLOAD=PASS'

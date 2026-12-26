@@ -1,7 +1,7 @@
 [package]
 default-run = "edgeswarm-unified-node"
 name = "edgeswarm-unified-node"
-version = "1.9.0"
+version = "1.9.1"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -48,7 +48,7 @@ ctrlc = "3"
 fs2 = "0.4"
 
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 minisign-verify = "=0.2.5"
 
 [[bin]]
@@ -57,6 +57,7 @@ path = "src/bin/edgeswarm_linux_update_verify.rs"
 required-features = ["release-helper-common"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std","NSProcessInfo"] }
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }
 libc = "0.2"
 
@@ -286,3 +287,8 @@ required-features = ["dev-tools"]
 name = "edgeswarm-unified-node"
 path = "src/main.rs"
 required-features = ["desktop"]
+
+[[bin]]
+name = "desktop-artifact-check"
+path = "src/bin/desktop_artifact_check.rs"
+required-features = ["dev-tools"]

@@ -282,3 +282,116 @@ mod tests {
         );
     }
 }
+
+// Explicit offline diagnostics only. Use the same signed registry verifier and discovery
+// code as the running node, with no network refresh or fingerprint-cache writes.
+#[cfg(feature = "dev-tools")]
+pub fn verify_single_local_v191(root: &Path, expected: &str) -> Result<(), String> {
+    use crate::core::signed_model_registry::{
+        install_verified_model_registry_v171, verify_signed_model_registry_v171,
+    };
+    let envelope_path = root
+        .parent()
+        .ok_or("model_data_root_missing")?
+        .join("signed_model_registry_v1.json");
+    let envelope =
+        fs::read_to_string(&envelope_path).map_err(|_| "model_registry_cache_unavailable")?;
+    let registry = verify_signed_model_registry_v171(&envelope)?;
+    println!("CACHED_REGISTRY_SIGNATURE_AND_TIME=PASS");
+    let def = registry
+        .payload
+        .models
+        .iter()
+        .find(|m| m.selected_model == expected)
+        .ok_or("expected_model_missing_from_signed_registry")?;
+    if def.artifacts.len() != 1 || def.artifacts[0].artifact_role != "model" {
+        return Err("single_text_model_required".into());
+    }
+    let file = def.artifacts[0].clone();
+    install_verified_model_registry_v171(registry);
+    let discovered = discover_models(root);
+    println!("DISCOVERED_MODEL_COUNT={}", discovered.len());
+    let [model] = discovered.as_slice() else {
+        return Err("expected_one_discovered_model".into());
+    };
+    if model.selected_model != expected || model.file_name != file.filename {
+        return Err("discovered_model_identity_mismatch".into());
+    }
+    println!(
+        "MODEL={} CAPABILITY={} TIER={} RUNTIME={}",
+        model.selected_model, model.capability, model.tier, model.runtime
+    );
+    verify_local_artifact_v191(root, &file.filename, &file.sha256)?;
+    // An expired or replaced registry must not pass after a long disk read.
+    if fs::read_to_string(envelope_path).ok().as_deref() != Some(envelope.as_str()) {
+        return Err("model_registry_changed_during_check".into());
+    }
+    verify_signed_model_registry_v171(&envelope)?;
+    println!("SINGLE_MODEL_VERIFIED=PASS");
+    Ok(())
+}
+
+#[cfg(feature = "dev-tools")]
+fn verify_local_artifact_v191(root: &Path, name: &str, digest: &str) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    let path = root.join(name);
+    let stamp = || -> Result<_, String> {
+        if candidate_files(root) != [path.as_path()] {
+            return Err("expected_one_local_gguf".into());
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|_| "model_metadata_unavailable")?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err("expected_regular_model_file".into());
+        }
+        Ok((
+            meta.len(),
+            meta.modified()
+                .map_err(|_| "model_modified_time_unavailable")?,
+        ))
+    };
+    let before = stamp()?;
+    println!("HASHING_MODEL_BYTES={}", before.0);
+    let start = Instant::now();
+    let mut last = start;
+    let actual = crate::core::certificate_match::sha256_file_guarded_v1(&path, || {
+        if last.elapsed() >= Duration::from_secs(5) {
+            println!("HASHING_MODEL_SECONDS={}", start.elapsed().as_secs());
+            last = Instant::now();
+        }
+        Ok(())
+    })?;
+    if stamp()? != before {
+        return Err("model_file_changed_during_check".into());
+    }
+    if !actual.eq_ignore_ascii_case(digest) {
+        return Err("model_sha256_mismatch".into());
+    }
+    println!("MODEL_SHA256={actual}");
+    Ok(())
+}
+
+#[cfg(all(test, feature = "dev-tools"))]
+#[test]
+fn single_local_model_check_is_read_only_v191() {
+    let dir = std::env::temp_dir().join(format!("model-inventory-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&dir).unwrap();
+    let name = "Qwen2.5-3B-Instruct-Q4_K_M.gguf";
+    let path = dir.join(name);
+    fs::write(&path, b"synthetic model").unwrap();
+    let sha = crate::core::certificate_match::sha256_file(&path).unwrap();
+    assert!(verify_local_artifact_v191(&dir, name, &sha).is_ok());
+    assert_eq!(
+        verify_local_artifact_v191(&dir, name, &"0".repeat(64)).unwrap_err(),
+        "model_sha256_mismatch"
+    );
+    let other = dir.join("old");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("unexpected.GGUF"), b"second").unwrap();
+    assert_eq!(
+        verify_local_artifact_v191(&dir, name, &sha).unwrap_err(),
+        "expected_one_local_gguf"
+    );
+    assert_eq!(fs::read(path).unwrap(), b"synthetic model");
+    assert_eq!(fs::read(other.join("unexpected.GGUF")).unwrap(), b"second");
+    fs::remove_dir_all(dir).unwrap();
+}

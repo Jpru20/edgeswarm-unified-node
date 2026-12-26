@@ -1457,3 +1457,30 @@ pub(crate) fn select_legacy_return_target_v190(
     bind_idle_pack_v1(&mut pack,registry,ram)?;
     Ok((d.clone(),Some(pack)))
 }
+
+#[test]
+fn level_four_pack_binds_both_exact_artifacts_v191() {
+    let mut defs = Vec::new();
+    let mut files = Vec::new();
+    for (id,name,hash) in [("qwen2.5:14b","general","a"),("qwen2.5-coder:14b","coder","b")] {
+        let filename=format!("{name}.gguf");
+        let sha=hash.repeat(64);
+        defs.push(serde_json::from_value(serde_json::json!({
+            "selectedModel":id,"artifactId":name,"capability":"Neural-Inference-14B",
+            "tier":4,"runtime":"llama.cpp","minRamGb":16,"defaultCtx":4096,
+            "defaultMaxTokens":512,"allowedMaxTokens":4096,"experimental":false,
+            "priority":1,"quantization":"Q4_K_M","patterns":[filename],
+            "artifacts":[{"artifactRole":"model","filename":filename,
+                "downloadUrl":format!("https://example.invalid/{filename}"),"sha256":sha}]
+        })).unwrap());
+        files.push(ModelArtifactV1{model_id:Some(id.to_owned()),filename,
+            download_url:String::new(),sha256:sha,artifact_role:"model".into()});
+    }
+    let mut rec=ModelRecommendationV1{model_id:"qwen2.5:14b".into(),
+        capability:Some("Neural-Inference-14B".into()),runtime:"llama.cpp".into(),
+        level:4,should_download:true,download_blocked:false,files};
+    bind_signed_recommendation_v1(&mut rec,&defs,32<<30).unwrap();
+    assert_ne!(rec.files[0].download_url,rec.files[1].download_url);
+    rec.files[1].model_id=rec.files[0].model_id.clone();
+    assert!(bind_signed_recommendation_v1(&mut rec,&defs,32<<30).is_err());
+}

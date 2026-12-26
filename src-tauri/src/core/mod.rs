@@ -119,7 +119,7 @@ impl NodeState {
                 // LINUX_V174_RUNTIME_CERTIFICATE_ACCELERATION_FIX
                 // Match capacity certificates to the selected runtime,
                 // while retaining physical GPU detection for hardware reporting.
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows, all(target_os="macos",target_arch="aarch64")))]
                 let certificate_acceleration =
                     crate::runtime::llama_process::LlamaProcessConfig::for_model(
                         model_root.as_path()
@@ -131,7 +131,7 @@ impl NodeState {
                     })
                     .unwrap_or_else(|_| "unavailable".to_string());
 
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", windows, all(target_os="macos",target_arch="aarch64"))))]
                 let certificate_acceleration = acceleration.backend.clone();
 
                 match per_model_state::resolve_per_model_states(

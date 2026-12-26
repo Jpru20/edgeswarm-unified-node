@@ -160,6 +160,20 @@ impl LlamaCppHttpExecutor {
         Ok(executor)
     }
 
+    #[cfg(feature = "dev-tools")]
+    pub fn private_certification_v191(
+        url: &str, model: &str, stop: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        if !crate::core::swarm_token_context_v1::is_loopback_runtime_v176(url) {
+            return Err("private_certificate_endpoint_must_be_local".into());
+        }
+        let mut executor = Self::new_for_model(url, model)?;
+        executor.client = Client::builder().timeout(Duration::from_secs(120)).no_proxy()
+            .redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
+        executor.set_cancel_v1(Some(stop));
+        Ok(executor)
+    }
+
     pub(crate) fn set_cancel_v1(&mut self,cancel:Option<Arc<AtomicBool>>){
         self.cancel_v1=cancel;
     }

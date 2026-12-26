@@ -167,6 +167,55 @@ mod tests {
     }
 
     #[test]
+    fn v190_single_gguf_preserves_two_certified_jobs_v191() {
+        use crate::core::{
+            capacity::CapacityCertificateV1,
+            certificate_match::{certificate_match_failures, CertificateMatchContext},
+            certification_workload::NEURAL_REALWORLD_PACK_ID_V1,
+            model_registry::OUTPUT_LIMIT_POLICY_VERSION,
+        };
+        let digest = "f".repeat(64);
+        let id = "Qwen2.5-3B-Instruct-Q4_K_M";
+        let capability = "Neural-Inference-3B";
+        let mut samples = vec![sample(1, 6000, 300, 20.0), sample(2, 7750, 370, 30.0)];
+        for s in &mut samples {
+            s.certification_pack_id = NEURAL_REALWORLD_PACK_ID_V1.into();
+            s.peak_memory_bytes = None;
+        }
+        let mut c = CapacityCertificateV1 {
+            certificate_version: "edgeswarm-capacity-certificate-v1".into(),
+            certification_pack_id: NEURAL_REALWORLD_PACK_ID_V1.into(),
+            installation_id: "fixture".into(), model_id: id.into(), model_sha256: digest.clone(),
+            model_capability: capability.into(), quantization: "Q4_K_M".into(),
+            runtime: "llama.cpp".into(), runtime_version: "fixture-runtime".into(),
+            acceleration: "vulkan".into(), benchmark_mode: "no_cache_prompt".into(),
+            native_fit_v1: None, capacity_policy_version: CAPACITY_POLICY_VERSION_V2.into(),
+            output_limit_policy_version: OUTPUT_LIMIT_POLICY_VERSION.into(),
+            tested_concurrency_levels: vec![1, 2], rejected_concurrency: None,
+            certified_concurrency: 2, burst_concurrency: None, baseline_tokens_per_second: 20.0,
+            certified_tokens_per_second: 30.0, latency_multiplier: 7750.0 / 6000.0,
+            quality_pass_rate: 1.0, app_version: "1.9.0".into(), created_at_unix_ms: 1, samples,
+        };
+        let ctx = CertificateMatchContext {
+            installation_id: "fixture", model_id: id, model_sha256: &digest,
+            model_capability: capability, quantization: "Q4_K_M", runtime: "llama.cpp",
+            runtime_version: "fixture-runtime", acceleration: "vulkan",
+            certification_pack_id: NEURAL_REALWORLD_PACK_ID_V1, benchmark_mode: "no_cache_prompt",
+            capacity_policy_version: CAPACITY_POLICY_VERSION_V2,
+            output_limit_policy_version: OUTPUT_LIMIT_POLICY_VERSION,
+        };
+        assert!(certificate_match_failures(&c, &ctx).is_empty());
+        c.runtime_version.push('x');
+        assert!(!certificate_match_failures(&c, &ctx).is_empty());
+        c.runtime_version.pop();
+        c.model_sha256 = "b".repeat(64);
+        assert!(!certificate_match_failures(&c, &ctx).is_empty());
+        c.model_sha256 = digest.clone();
+        c.samples[1].task_results[0].output_valid = false;
+        assert!(!certificate_match_failures(&c, &ctx).is_empty());
+    }
+
+    #[test]
     fn lfm3_measured_two_slots_pass_v2_but_not_v1() {
         let samples = vec![
             sample(1, 2256, 300, 26.800429953421713),

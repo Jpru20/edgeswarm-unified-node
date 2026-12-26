@@ -20,6 +20,9 @@ pub const MODEL_REGISTRY_VERSION: &str = "edgeswarm-canonical-model-registry-v2"
 pub const OUTPUT_LIMIT_POLICY_VERSION: &str = "edgeswarm-output-limit-policy-v2";
 
 pub const MODEL_REGISTRY_V1: &[ModelSpecV1] = &[
+    // Older Windows installations can still contain the LFM3 benchmark.
+    // Without a signed registry the desktop must not resurrect it by filename.
+    #[cfg(not(any(windows, target_os = "macos")))]
     ModelSpecV1 {
         selected_model: "lfm3:1.7b",
         capability: "Neural-Inference-3B",
@@ -249,6 +252,7 @@ pub const MODEL_REGISTRY_V1: &[ModelSpecV1] = &[
 ];
 
 const PRIORITY_3B: &[&str] = &[
+    #[cfg(not(any(windows, target_os = "macos")))]
     "lfm3:1.7b",
     "qwen2.5:3b",
 ];
@@ -286,6 +290,7 @@ const PRIORITY_GENERIC: &[&str] = &[
     "gpt-oss:20b",
     "llama3.1:8b",
     "qwen2.5:7b",
+    #[cfg(not(any(windows, target_os = "macos")))]
     "lfm3:1.7b",
     "qwen2.5:3b",
 ];
@@ -599,10 +604,21 @@ mod tests {
                 "gpt-oss:20b",
                 "llama3.1:8b",
                 "qwen2.5:7b",
+                #[cfg(not(any(windows, target_os = "macos")))]
                 "lfm3:1.7b",
                 "qwen2.5:3b",
             ]
         );
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn desktop_builtin_level_two_is_qwen_only_v191() {
+        assert_eq!(capability_priority("Neural-Inference-3B").unwrap(), ["qwen2.5:3b"]);
+        let level_two: Vec<_> = MODEL_REGISTRY_V1.iter().filter(|m| m.tier == 2)
+            .map(|m| m.selected_model).collect();
+        assert_eq!(level_two, ["qwen2.5:3b"]);
+        assert!(!PRIORITY_GENERIC.contains(&"lfm3:1.7b"));
     }
 
     #[test]

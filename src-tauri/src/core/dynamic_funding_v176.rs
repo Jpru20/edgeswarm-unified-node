@@ -70,7 +70,7 @@ fn loopback(base: &str) -> bool {
 }
 
 fn local_client() -> Result<Client,String> {
-    Client::builder().no_proxy().timeout(Duration::from_secs(3)).build()
+    Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(3)).build()
         .map_err(|_| "funding_local_client_failed".into())
 }
 fn local_call(http: &Client, base: &str, body: &Value) -> Result<Value,String> {
@@ -382,8 +382,13 @@ fn legacy_funding_metadata_version_v1(version:&str,macos:bool)->bool{
 pub(crate) fn runtime_context_metadata_v176(
     h: &crate::core::production_heartbeat::ProductionHeartbeatV1
 ) -> Option<Value> {
-    if !cfg!(any(target_os="macos",target_os="windows",target_os="linux"))
-        || !(legacy_funding_metadata_version_v1(&h.app_version,cfg!(target_os="macos")) || (cfg!(all(target_os="linux",target_arch="x86_64"))&&h.app_version=="1.9.0"))
+    measured_at_v191(h,crate::runtime::llama_process::LLAMA_DEFAULT_PORT)
+}
+
+pub(crate) fn measured_at_v191(
+    h:&crate::core::production_heartbeat::ProductionHeartbeatV1, port:u16
+) -> Option<Value> {
+    if !runtime_context_version_v191(std::env::consts::OS,std::env::consts::ARCH,&h.app_version)
         || h.status!="online" || h.model_status!="ready"
         || h.runtime.as_deref()!=Some("llama.cpp")
         || h.metadata.company_model_v1.ready
@@ -410,7 +415,7 @@ pub(crate) fn runtime_context_metadata_v176(
 
     let base=format!("http://{}:{}",
         crate::runtime::llama_process::LLAMA_DEFAULT_HOST,
-        crate::runtime::llama_process::LLAMA_DEFAULT_PORT);
+        port);
     let http=local_client().ok()?;
     let props:Value=http.get(format!("{base}/props")).send().ok()?
         .error_for_status().ok()?.json().ok()?;
@@ -537,4 +542,22 @@ mod tests {
         let s=session.shared.lock().unwrap();assert!(s.saw_pause);assert!(s.saw_reload);assert!(s.saw_unconfirmed);assert_eq!(s.grant,8192);
         println!("MAC_CLIENT_RUNTIME_FUNDING_BRIDGE=PASS");
     }
+}
+
+#[test]
+fn desktop_191_context_is_not_legacy_funding_opt_in() {
+    // The old Windows branch suppressed measured context unless the release was 1.7.x.
+    assert!(runtime_context_version_v191("windows", "x86_64", "1.9.1"));
+    assert!(runtime_context_version_v191("macos", "aarch64", "1.9.1"));
+    assert!(!runtime_context_version_v191("windows", "aarch64", "1.9.1"));
+    assert!(!runtime_context_version_v191("macos", "x86_64", "1.9.1"));
+    assert!(!runtime_context_version_v191("windows", "x86_64", "9.0.0"));
+    assert!(!legacy_funding_metadata_version_v1("1.9.1",false));
+}
+fn runtime_context_version_v191(os:&str,arch:&str,version:&str)->bool{
+    if version=="1.9.1" {
+        return matches!((os,arch),("windows","x86_64") | ("macos","aarch64"));
+    }
+    legacy_funding_metadata_version_v1(version,os=="macos")
+        || (os=="linux" && arch=="x86_64" && version=="1.9.0")
 }

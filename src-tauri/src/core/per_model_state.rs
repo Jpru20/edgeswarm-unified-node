@@ -191,10 +191,27 @@ pub fn resolve_per_model_states(
     installation_id: &str,
     acceleration: &str,
 ) -> Result<Vec<PerModelStateV1>, String> {
+    resolve_with_evidence_v191(model_root, runtime_path, installation_id, acceleration,
+        crate::core::controlled_execution_v1::enabled(), |model| {
+            let fp = resolve_model_fingerprint(&model.selected_model, &model.path, false)?;
+            Ok((fp.sha256, fp.cache_hit))
+        })
+}
+
+// Keep the release and local comparison on the same certificate matcher.
+// The local comparison must never update the installed fingerprint cache.
+fn resolve_with_evidence_v191(
+    model_root: &Path,
+    runtime_path: &Path,
+    installation_id: &str,
+    acceleration: &str,
+    include_fitted: bool,
+    fingerprint_of: impl Fn(&DiscoveredModelV1) -> Result<(String, bool), String>,
+) -> Result<Vec<PerModelStateV1>, String> {
     let runtime_version = resolve_runtime_version_v1(runtime_path)?;
     let mut certificates=load_certificates();
     certificates.retain(|c|match c.native_fit_v1.as_ref(){
-        Some(f)=>crate::core::controlled_execution_v1::enabled()
+        Some(f)=>include_fitted
             &&c.benchmark_mode==crate::runtime::context_planner_v1::FIT_BENCHMARK_MODE_V1
             &&f.model_sha256==c.model_sha256&&f.valid(c.certified_concurrency),
         None=>c.benchmark_mode=="no_cache_prompt",
@@ -249,7 +266,7 @@ pub fn resolve_per_model_states(
             continue;
         }
 
-        let fingerprint = match resolve_model_fingerprint(&model.selected_model, &model.path, false)
+        let (model_sha, cache_hit) = match fingerprint_of(&model)
         {
             Ok(value) => value,
             Err(_) => {
@@ -261,12 +278,12 @@ pub fn resolve_per_model_states(
         };
 
         state.fingerprint_resolved = true;
-        state.fingerprint_cache_hit = Some(fingerprint.cache_hit);
+        state.fingerprint_cache_hit = Some(cache_hit);
 
         let mut relevant_certificate_seen = false;
 
         for certificate in candidates {
-            if certificate.model_sha256 != fingerprint.sha256 {
+            if certificate.model_sha256 != model_sha {
                 continue;
             }
 
@@ -324,7 +341,7 @@ pub fn resolve_per_model_states(
             let context = CertificateMatchContext {
                 installation_id,
                 model_id: &artifact_id,
-                model_sha256: &fingerprint.sha256,
+                model_sha256: &model_sha,
                 model_capability: &model.capability,
                 quantization:
                     policy.quantization.as_str(),
@@ -399,6 +416,68 @@ impl From<&PerModelStateV1> for ModelState {
             native_fit_v1:state.native_fit_v1.clone(),
         }
     }
+}
+
+// Inspect the saved layout without acquiring a provider session, contacting a
+// service, creating an identity, updating a fingerprint, or writing a certificate.
+#[cfg(feature = "dev-tools")]
+pub fn local_comparison_v191(
+    path: &Path, selected: &str, acceleration: &str,
+) -> Result<(crate::runtime::llama_process::LlamaProcessConfig, PerModelStateV1), String> {
+    use crate::core::{identity::NodeIdentity, model_discovery::verify_single_local_v191,
+        signed_model_registry::signed_model_definition_v171};
+    use crate::runtime::{context_planner_v1::native_fit_floor_v1,
+        llama_process::runtime_acceleration_for_config_v1};
+    let root = path.parent().ok_or("missing_models_directory")?;
+    if root != adapters::app_data_dir().join("models") {
+        return Err("comparison_model_root_mismatch".into());
+    }
+    let identity: NodeIdentity = serde_json::from_slice(
+        &fs::read(adapters::identity_file_path()).map_err(|_| "installed_identity_unavailable")?
+    ).map_err(|_| "installed_identity_invalid")?;
+    if identity.installation_id.trim().is_empty() {
+        return Err("installed_identity_missing".into());
+    }
+    verify_single_local_v191(root, selected)?;
+    let d = signed_model_definition_v171(selected).ok_or("comparison_definition_missing")?;
+    let [artifact] = d.artifacts.as_slice() else { return Err("expected_one_text_model".into()); };
+    if d.experimental || d.vision_capability.is_some() || d.runtime != "llama.cpp"
+        || artifact.artifact_role != "model" || root.join(&artifact.filename) != path {
+        return Err("comparison_model_mismatch".into());
+    }
+    let cfg = crate::core::node_service::execution_config_for_certified_model_v1(
+        path.to_str().ok_or("model_path_invalid")?.into(), acceleration, selected)?;
+    if runtime_acceleration_for_config_v1(&cfg) != acceleration {
+        return Err("comparison_backend_mismatch".into());
+    }
+    // Read both certificate formats for this isolated comparison. No control
+    // scope is entered and no authority to accept assignments is conferred.
+    let mut states = resolve_with_evidence_v191(root, &cfg.executable, &identity.installation_id,
+        acceleration, true, |m| {
+            if m.selected_model != selected || m.path != path {
+                return Err("comparison_model_changed".into());
+            }
+            Ok((artifact.sha256.clone(), false))
+        })?;
+    if states.len() != 1 { return Err("comparison_inventory_changed".into()); }
+    let m = states.remove(0);
+    if m.selected_model != selected || m.status != "ready" || m.acceleration != acceleration
+        || m.capacity_status != CapacityStatus::Certified || m.certified_concurrency.unwrap_or(0) == 0 {
+        return Err(format!("comparison_certificate_unavailable:status={},loaded={},backend={}",
+            m.status, m.certificate_loaded, m.acceleration));
+    }
+    if let Some(f) = m.native_fit_v1.as_ref() {
+        let hw = if let Some((_, id)) = adapters::hardware_identity_override() { id }
+            else if let Some((source, material)) = adapters::hardware_identity_material() {
+                crate::core::hardware_identity::HardwareIdentity::from_material(&source, &material)?.hardware_id
+            } else { return Err("comparison_hardware_identity_unavailable".into()); };
+        if hw != f.hardware_id || native_fit_floor_v1(&d) != Some(f.minimum_per_slot)
+            || f.threads != cfg.threads || f.gpu_layers != cfg.gpu_layers
+            || f.runtime_sha256 != crate::core::certificate_match::sha256_file(&cfg.executable)? {
+            return Err("comparison_fitted_identity_mismatch".into());
+        }
+    }
+    Ok((cfg, m))
 }
 
 #[cfg(test)]

@@ -167,16 +167,34 @@ impl ManagedLlamaProcess {
 
     pub(crate) fn start_guarded_v1(config:&LlamaProcessConfig,
         check:impl FnMut()->Result<(),String>)->Result<Self,String>{
-        Self::start_internal_v1(config,None,check)
+        Self::start_internal_v1(config,None,check,None)
     }
 
     pub(crate) fn start_context_fitted_v1(config:&LlamaProcessConfig,floor:u32,
         check:impl FnMut()->Result<(),String>)->Result<Self,String>{
-        Self::start_internal_v1(config,Some(floor),check)
+        Self::start_internal_v1(config,Some(floor),check,None)
+    }
+
+    // The local diagnostic owns both ends of this pipe. Normal node launches
+    // never capture model or worker output.
+    #[cfg(feature = "dev-tools")]
+    pub fn start_smoke_v191(
+        config: &LlamaProcessConfig, floor: Option<u32>, log: std::io::PipeWriter,
+        check: impl FnMut() -> Result<(), String>,
+    ) -> Result<Self, String> {
+        if config.host != LLAMA_DEFAULT_HOST || config.port < 20000 {
+            return Err("smoke_requires_private_loopback_port".into());
+        }
+        Self::start_internal_v1(config, floor, check, Some(log))
+    }
+
+    #[cfg(feature = "dev-tools")]
+    pub fn smoke_slots_v191(&self, config: &LlamaProcessConfig) -> Result<Vec<(u64, u32)>, String> {
+        super::context_planner_v1::probe_slot_layout_v1(self.base_url(), &config.model_path)
     }
 
     fn start_internal_v1(config:&LlamaProcessConfig,fit_floor:Option<u32>,
-        mut check:impl FnMut()->Result<(),String>)->Result<Self,String>{
+        mut check:impl FnMut()->Result<(),String>, diagnostic:Option<std::io::PipeWriter>)->Result<Self,String>{
         check()?;
 
         validate_config(config)?;
@@ -206,6 +224,17 @@ impl ManagedLlamaProcess {
             return Err("lfm3_requires_model_native_context".into());
         }
         command.args(lfm3_args);
+
+        // b12102 routes model-loader INFO through the common TRACE level.
+        // Set this only on our private child. Debug also includes dry-fit loads.
+        #[cfg(feature = "dev-tools")]
+        if diagnostic.is_some() {
+            command.env("LLAMA_ARG_LOG_VERBOSITY", "4")
+                .env("LLAMA_ARG_LOG_COLORS", "off")
+                .env_remove("LLAMA_ARG_LOG_JSONL")
+                .env_remove("LLAMA_ARG_LOG_FILE");
+        }
+        let stderr = diagnostic.map(Stdio::from).unwrap_or_else(Stdio::null);
 
         // Isolate customer prompt state on the patched desktop runtimes.
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -260,7 +289,7 @@ impl ManagedLlamaProcess {
             .arg(config.gpu_layers.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr);
 
         #[cfg(target_os = "windows")]
         {

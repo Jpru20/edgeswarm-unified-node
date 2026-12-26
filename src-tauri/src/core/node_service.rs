@@ -89,6 +89,10 @@ macro_rules! println {
     }};
 }
 
+#[cfg(any(test,all(windows,target_arch="x86_64"),all(target_os="macos",target_arch="aarch64")))]
+#[path="desktop_pool_v191/mod.rs"]
+mod desktop_pool_v191;
+
 fn first_task(mut r: GetJobsResponse) -> Option<TaskEnvelope> {
     if !r.tasks.is_empty() {
         Some(r.tasks.remove(0))
@@ -339,7 +343,7 @@ fn resolve_vision_projector_path_v171(
     Ok(Some(path))
 }
 
-fn execution_config_for_certified_model_v1(
+pub(crate) fn execution_config_for_certified_model_v1(
     model_path: String,
     certified_acceleration: &str,
     selected_model: &str,
@@ -3675,6 +3679,7 @@ pub fn run_node_service(
         let mut auto_cert_error_v1: Option<String> = None;
 
         for selected_model_v1 in auto_cert_models_v1 {
+            if stop.load(Ordering::Acquire) { return Ok(()); }
             println!(
                 "AUTOMATIC_CAPACITY_CERTIFICATION_MODEL={selected_model_v1}"
             );
@@ -3697,6 +3702,10 @@ pub fn run_node_service(
                     certification_error_v1(error_v1.clone());
 
                 auto_cert_error_v1 = Some(error_v1);
+                // Failed certification of one artifact must not suppress a different
+                // artifact sharing its capability (e.g. the two 14B code pack models).
+                if stop.load(Ordering::Acquire) { return Ok(()); }
+                #[cfg(not(any(windows, target_os = "macos")))]
                 break;
             }
         }
@@ -3758,6 +3767,24 @@ pub fn run_node_service(
             &[],
         );
 
+    }
+
+    if stop.load(Ordering::Acquire) { return Ok(()); }
+    #[cfg(any(all(windows,target_arch="x86_64"),all(target_os="macos",target_arch="aarch64")))]
+    if control_session_v1.is_none() && signed_registry_ready_v171
+        && env::var("EDGESWARM_RESIDENT_PROFILE").ok().as_deref() == Some("auto")
+    {
+        if !controlled_local_running_v1(&stop) { return Ok(()); }
+        if let Some(mut pool) = desktop_pool_v191::Dispatch::open(&state, &base_heartbeat, &stop)? {
+            desktop_pool_v191::serve(&mut pool,&state,&base_heartbeat,&auth_client,&mut auth,
+                &public_wallet.wallet_address,private_key.as_str(),&stop)?;
+            drop(pool);
+            if !controlled_local_running_v1(&stop){return Ok(())}
+            state=NodeState::detect();
+            base_heartbeat=ProductionHeartbeatV1::from_node_state(&state,env!("CARGO_PKG_VERSION"),"laptop",&[]);
+        }
+        desktop_pool_v191::recover_single(&mut state, &mut base_heartbeat)?;
+        if !controlled_local_running_v1(&stop) { return Ok(()); }
     }
 
     let mut active_selected_model = base_heartbeat.model_id.clone();

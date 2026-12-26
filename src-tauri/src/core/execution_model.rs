@@ -518,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn tier_auto_3b_prefers_lfm3_v171() {
+    fn tier_auto_3b_uses_platform_priority_v191() {
         let models = vec![
             ready_model(
                 "qwen2.5:3b",
@@ -555,7 +555,7 @@ mod tests {
 
         assert_eq!(
             resolved.selected_model,
-            "lfm3:1.7b"
+            if cfg!(any(windows, target_os = "macos")) { "qwen2.5:3b" } else { "lfm3:1.7b" }
         );
     }
 

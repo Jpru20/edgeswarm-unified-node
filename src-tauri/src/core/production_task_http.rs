@@ -123,6 +123,12 @@ pub fn send_heartbeat(
     auth: &mut LocalAuth,
     heartbeat: &ProductionHeartbeatV1,
 ) -> Result<u16, String> {
+    heartbeat_response_v191(http,auth_client,auth,heartbeat).map(|res|res.status().as_u16())
+}
+
+pub(crate) fn heartbeat_response_v191(
+    http:&Client,auth_client:&SupabaseAuthClient,auth:&mut LocalAuth,heartbeat:&ProductionHeartbeatV1,
+)->Result<reqwest::blocking::Response,String>{
     for auth_try in 0..2 {
         // LIVE_UPDATE_LIFECYCLE_SEND_REFRESH_V1
         //
@@ -133,6 +139,9 @@ pub fn send_heartbeat(
 
         live_heartbeat
             .refresh_update_lifecycle_v1();
+        if live_heartbeat.metadata.resident_pool_v1.is_some() && live_heartbeat.status!="online"{
+            return Err("resident_lifecycle_hold".into());
+        }
         if live_heartbeat.runtime.as_deref()!=Some("gizinfer"){
             live_heartbeat.metadata.runtime_context_v176 =
                 crate::core::dynamic_funding_v176::runtime_context_metadata_v176(&live_heartbeat);
@@ -169,7 +178,7 @@ pub fn send_heartbeat(
             return Err(format!("heartbeat_http_{status}"));
         }
 
-        return Ok(status);
+        return Ok(response);
     }
 
     Err("heartbeat_auth_failed_after_refresh".into())

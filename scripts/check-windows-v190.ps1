@@ -36,7 +36,15 @@ function Invoke-SwarmStage {
     $out = Join-Path $Work "$Name.out.log"
     $err = Join-Path $Work "$Name.err.log"
     Write-Host "START=$Name"
-    $process = Start-Process -FilePath $Program -ArgumentList $Arguments -WorkingDirectory $Repo -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+    $process = Start-Process -FilePath $Program -ArgumentList $Arguments -WorkingDirectory $Repo -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+    # Wait for the stage itself. A lingering descendant must not hold the checker.
+    $null = $process.Handle
+    while (!$process.WaitForExit(10000)) {
+        $last = Get-Item -LiteralPath @($out,$err) -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+        Write-Host "STAGE=$Name PID=$($process.Id) LOG=$($last.Name) BYTES=$($last.Length) UPDATED=$($last.LastWriteTime)"
+    }
+    if ($null -eq $process.ExitCode) { throw "${Name}_EXIT_CODE_UNAVAILABLE" }
     if ($process.ExitCode -ne 0) {
         Write-Host "LOCAL_LOGS=$out $err"
         $lines = Select-String -LiteralPath @($out,$err) -Pattern '^(error(\[E\d+\])?:|test .* FAILED$|test result:|RUNTIME_PROBE=FAIL|npm (ERR!|error) code|.*error TS\d+)' |
@@ -119,12 +127,13 @@ try {
     Write-Host "RUST_HOST=$hostTriple NODE=$(node.exe --version)"
     $base = @('--locked','--manifest-path','src-tauri/Cargo.toml','--no-default-features')
     Invoke-SwarmStage 'RUST' 'cargo.exe' (@('test') + $base + @('--lib')) @(
-        'test result: ok.', 'tier_auto_3b_prefers_lfm3_v171 ... ok',
+        'test result: ok.', 'tier_auto_3b_uses_platform_priority_v191 ... ok', 'desktop_builtin_level_two_is_qwen_only_v191 ... ok',
         'windows_35b_boundaries_and_preference ... ok',
         'windows_35b_capacity_never_grants_approval ... ok',
         'windows_35b_device_mapping_and_gpu_evidence ... ok',
         'lfm3_keeps_full_native_context_and_unrestricted_thinking ... ok',
         'requested_schema_reaches_local_http_with_both_transports_and_budgets ... ok')
+    Invoke-SwarmStage 'INVENTORY_TEST' 'cargo.exe' (@('test') + $base + @('--features','dev-tools','--lib','single_local_model_check_is_read_only_v191')) @('single_local_model_check_is_read_only_v191 ... ok')
     Invoke-SwarmStage 'HELPERS' 'cargo.exe' (@('check') + $base + @('--features','release-helper-common,release-helper-windows','--bin','edgeswarm-node-headless','--bin','edgeswarm-node-supervisor','--bin','edgeswarm-updater-runner'))
     $probe = @('run') + $base + @('--features','dev-tools','--bin','swarm-runtime-probe','--')
     Invoke-SwarmStage 'ELIGIBILITY' 'cargo.exe' ($probe + '--windows-eligibility') @('WINDOWS_35B_CANDIDATE=','HARDWARE_ONLY=YES')
