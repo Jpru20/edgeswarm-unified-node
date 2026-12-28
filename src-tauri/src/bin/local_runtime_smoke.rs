@@ -4,6 +4,7 @@ use edgeswarm_unified_node_lib::core::{
     capacity_policy::CapacityPolicy,
     certification_runner::{CertificationRunReport, CertificationRunner},
     certification_workload::{bind_neural_realworld_pack_v1, built_in_neural_realworld_v1},
+    hardware::available_memory_v191,
     per_model_state::local_comparison_v191,
     real_capacity_certification::certification_max_concurrency_v1,
 };
@@ -52,6 +53,14 @@ fn check_pause(p: &Path) -> Result<(), String> {
 }
 
 fn pressure(total: u64, available: u64) -> Result<(), String> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState as Thermal};
+        let heat = NSProcessInfo::processInfo().thermalState();
+        if heat == Thermal::Serious || heat == Thermal::Critical {
+            return Err("smoke_thermal_pressure".into());
+        }
+    }
     if available > total || available < reserve(total) {
         return Err("smoke_memory_pressure".into());
     }
@@ -89,10 +98,21 @@ fn offload(log: &str, backend: &str) -> Option<(u32, u32)> {
         let Some((name, size)) = text.split_once("model buffer size") else {
             continue;
         };
-        let Some(index) = name.trim().strip_prefix(kind) else {
-            continue;
-        };
-        if !index.bytes().all(|b| b.is_ascii_digit()) {
+        let name = name.trim();
+        let standard = name
+            .strip_prefix(kind)
+            .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()));
+        // The pinned Metal backend names its shared, mapped and private buffers
+        // MTLn, MTLn_Mapped and MTLn_Private. Host buffers cannot prove offload.
+        let apple = backend == "metal"
+            && name.strip_prefix("MTL").is_some_and(|s| {
+                let index = s
+                    .strip_suffix("_Mapped")
+                    .or_else(|| s.strip_suffix("_Private"))
+                    .unwrap_or(s);
+                !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())
+            });
+        if !standard && !apple {
             continue;
         }
         let bytes = size
@@ -189,11 +209,7 @@ fn main() -> Result<(), String> {
     let model =
         env::var("EDGESWARM_SMOKE_MODEL_ID").map_err(|_| "smoke_model_identity_required")?;
     let path = PathBuf::from(env::var_os("EDGESWARM_MODEL_PATH").ok_or("model_path_required")?);
-    let state = path
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("model_directory_missing")?
-        .join("desired_state.json");
+    let state = edgeswarm_unified_node_lib::core::desired_state::desired_state_path_v1();
     check_pause(&state)?;
     ctrlc::set_handler(|| CANCELLED.store(true, Ordering::Release)).map_err(|e| e.to_string())?;
     println!(
@@ -216,6 +232,7 @@ fn main() -> Result<(), String> {
             ));
         }
     }
+    println!("EXACT_CERTIFICATE=PASS MODEL={model} BACKEND={backend} SAVED_CONCURRENCY={target}");
     let fit = prior.native_fit_v1.as_ref();
     // Use the ordinary node's configuration unchanged, except for isolating
     // the listener. Preserve an exact fitted layout if the certificate has one.
@@ -235,7 +252,7 @@ fn main() -> Result<(), String> {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     let total = sys.total_memory();
-    let start = sys.available_memory();
+    let start = available_memory_v191(&sys);
     let mut low = start;
     let weights = path.metadata().map_err(|e| e.to_string())?.len();
     println!(
@@ -252,7 +269,7 @@ fn main() -> Result<(), String> {
         }
         check_pause(&state)?;
         sys.refresh_memory();
-        let now = sys.available_memory();
+        let now = available_memory_v191(&sys);
         low = low.min(now);
         pressure(total, now)?;
         if tick.elapsed() >= Duration::from_secs(4) {
@@ -371,10 +388,12 @@ fn main() -> Result<(), String> {
     let gpu = offload(&text, &prior.acceleration);
     if gpu.is_none() && prior.acceleration != "cpu" {
         // Report only counters, never child log lines, prompts, files or identifiers.
-        let layers = text.lines()
+        let layers = text
+            .lines()
             .filter(|l| l.contains("offloaded ") && l.contains("layers to GPU"))
             .count();
-        let buffers = text.lines()
+        let buffers = text
+            .lines()
             .filter(|l| l.contains("model buffer size"))
             .count();
         println!("OFFLOAD_LOG_RECEIVED={received} BYTES={} CAP_REACHED={} LAYER_REPORTS={layers} BUFFER_REPORTS={buffers}",
@@ -491,6 +510,39 @@ mod tests {
             format!("{counts}{host}{device}").replace("Vulkan0", "CUDA0"),
         ] {
             assert_eq!(offload(&incomplete, "vulkan"), None);
+        }
+    }
+
+    #[test]
+    fn pinned_apple_metal_requires_explicit_layer_and_device_buffer_evidence() {
+        let header = "load_tensors: offloaded 18/25 layers to GPU\n";
+        for name in [
+            "MTL0",
+            "MTL0_Mapped",
+            "MTL0_Private",
+            "MTL1",
+            "Metal",
+            "Metal0",
+        ] {
+            let buffer = format!("load_tensors: {name} model buffer size = 56.0 MiB");
+            let log = format!("{header}{buffer}");
+            assert_eq!(offload(&log, "metal"), Some((18, 25)), "{name}");
+            assert_eq!(offload(&buffer, "metal"), None);
+            assert_eq!(offload(&log, "cuda"), None);
+            assert_eq!(offload(&log, "vulkan"), None);
+            assert_eq!(offload(&log.replace("56.0", "0.0"), "metal"), None);
+            assert_eq!(offload(&log.replace("18/25", "0/25"), "metal"), None);
+        }
+        for name in [
+            "MTL",
+            "MTL0_Host",
+            "MTL_Private",
+            "MTL0_MappedX",
+            "CPU_Mapped",
+            "MTL0_Mapped_Private",
+        ] {
+            let log = format!("{header}load_tensors: {name} model buffer size = 56.0 MiB");
+            assert_eq!(offload(&log, "metal"), None, "{name}");
         }
     }
 

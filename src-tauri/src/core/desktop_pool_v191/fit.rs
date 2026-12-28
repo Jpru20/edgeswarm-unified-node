@@ -34,6 +34,7 @@ pub(super) struct Resources {
     pub total: u64,
     pub heat: u64,
     pub cpus: usize,
+    metal_limit_mib: Option<u64>,
 }
 fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
@@ -63,18 +64,32 @@ pub(super) fn gpu_row_v191(raw: &str) -> Option<(u64, u64, u64)> {
     }
     Some((free, total, whole.parse().ok()?))
 }
+impl Candidate {
+    pub(super) fn estimate_mib(&self) -> u64 {
+        self.size.saturating_mul(3).div_ceil(2).saturating_add(1024)
+    }
+}
 impl Resources {
     pub fn read(acc: &str) -> Option<Self> {
         let mut sys = sysinfo::System::new();
         sys.refresh_memory();
         let ram_total = sys.total_memory() >> 20;
-        let ram = sys.available_memory() >> 20;
+        let ram = crate::core::hardware::available_memory_v191(&sys) >> 20;
         let cpus = std::thread::available_parallelism().ok()?.get();
         if ram == 0 || ram > ram_total {
             return None;
         }
         let (free, total, heat) = super::platform::budget(acc, ram, ram_total, cpus)?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let metal_limit_mib = if acc == "metal" {
+            Some(crate::adapters::metal_limit_mib()?.min(ram_total))
+        } else {
+            None
+        };
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let metal_limit_mib = None;
         Some(Self {
+            metal_limit_mib,
             ram,
             ram_total,
             free,
@@ -93,7 +108,19 @@ impl Resources {
             && self.free >= 2048.max(self.total / 10) + extra
     }
     pub fn fits(self, c: &Candidate) -> bool {
-        let need = c.size.saturating_mul(3).div_ceil(2).saturating_add(1024);
+        self.fits_after(c, 0)
+    }
+    pub fn fits_after(self, c: &Candidate, resident_mib: u64) -> bool {
+        let need = c.estimate_mib();
+        // Fresh host RAM already reflects loaded lanes. Count those lanes
+        // again only when comparing with the independent Metal ceiling.
+        if c.accel == "metal"
+            && !self
+                .metal_limit_mib
+                .is_some_and(|max| max.saturating_sub(resident_mib) >= need)
+        {
+            return false;
+        }
         self.safe(false)
             && c.size > 0
             && self.free.saturating_sub(2048.max(self.total / 10)) >= need
@@ -213,6 +240,7 @@ mod tests {
                 total,
                 heat,
                 cpus: 4,
+                metal_limit_mib: Some(12288),
             };
             assert_eq!(r.safe(false), running);
             assert_eq!(r.safe(true), resume);
@@ -257,6 +285,7 @@ mod tests {
             free: 36000,
             total: 96000,
             cpus: 4,
+            metal_limit_mib: Some(12288),
             heat: 60,
         };
         assert!(r.fits(&model("qwen2.5:14b", 14)));
@@ -275,6 +304,7 @@ mod tests {
             free: 11076,
             total: 16384,
             cpus: 10,
+            metal_limit_mib: Some(12288),
             heat: 0,
         };
         let mut xs = vec![
@@ -316,6 +346,37 @@ mod tests {
 mod desktop {
     use super::*;
     #[test]
+    fn metal_working_set_is_a_ceiling_and_never_extra_ram() {
+        let mut r = Resources {
+            ram: 10000,
+            ram_total: 16384,
+            free: 8976,
+            total: 16384,
+            cpus: 10,
+            heat: 0,
+            metal_limit_mib: Some(8192),
+        };
+        let model = Candidate {
+            id: "qwen2.5:3b".into(),
+            cap: "Neural-Inference-3B".into(),
+            certified: 2,
+            size: 2048,
+            accel: "metal".into(),
+        };
+        assert!(r.fits_after(&model, 4096));
+        assert!(!r.fits_after(&model, 4097));
+        assert!(!r.fits_after(&model, u64::MAX));
+        r.metal_limit_mib = None;
+        assert!(!r.fits(&model));
+        r.metal_limit_mib = Some(16384);
+        r.ram = 7167;
+        r.free = r.ram - 1024;
+        assert!(!r.fits(&model));
+        r.ram += 1;
+        r.free += 1;
+        assert!(r.fits(&model));
+    }
+    #[test]
     fn unified_memory_is_one_budget() {
         let mut r = Resources {
             ram: 7000,
@@ -324,6 +385,7 @@ mod desktop {
             total: 16384,
             heat: 0,
             cpus: 10,
+            metal_limit_mib: Some(12288),
         };
         let m = Candidate {
             id: "qwen2.5:7b".into(),
@@ -347,6 +409,7 @@ mod desktop {
             total: 8192,
             heat: 55,
             cpus: 12,
+            metal_limit_mib: Some(12288),
         };
         let m = Candidate {
             id: "qwen2.5:7b".into(),

@@ -117,6 +117,14 @@ impl LlamaProcessConfig {
                 }
             });
 
+        // A layer request alone cannot establish that a Metal device exists.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let gpu_layers = if adapters::detect_acceleration().backend == "metal" {
+            gpu_layers
+        } else {
+            0
+        };
+
         Ok(Self {
             executable,
             model_path: model_path.into(),

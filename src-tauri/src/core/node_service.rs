@@ -370,6 +370,19 @@ pub(crate) fn execution_config_for_certified_model_v1(
         }
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        if certified_acceleration == "cpu" {
+            config.gpu_layers = 0;
+        }
+        let actual = runtime_acceleration_for_config_v1(&config);
+        if actual != certified_acceleration {
+            return Err(format!(
+                "certified_runtime_acceleration_unavailable:expected={certified_acceleration}:actual={actual}"
+            ));
+        }
+    }
+
     // LINUX_V174_SIGNED_VISION_PROJECTOR_RUNTIME
     // Text models remain unchanged. Certified Linux vision models
     // require their signed, checksum-verified projector on every
@@ -1062,7 +1075,7 @@ fn model_recommendation_payload_v1(state: &NodeState) -> Value {
             .unwrap_or_else(|| state.hardware.cpu_brand.clone()),
         "cudaAvailable": backend.contains("cuda"),
         "metalAvailable":
-            backend.contains("metal") || macos,
+            state.acceleration.available && backend == "metal",
         "gpuMemoryMb":
             state
                 .acceleration
@@ -3923,7 +3936,12 @@ pub fn run_node_service(
         crate::core::linux_update_v181::wait_for_activation_v181(
             &http,&auth_client,&mut auth,&base_heartbeat,&stop)?;
     }
-    let initial_heartbeat_v1=if control_session_v1.is_some(){
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut mac_held = control_session_v1.is_none()
+        && crate::core::hardware::apple_admission_paused_v191(false);
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let mac_held = false;
+    let initial_heartbeat_v1=if control_session_v1.is_some() || mac_held {
         controlled_held_heartbeat_v1(&base_heartbeat)
     }else{base_heartbeat.clone()};
     let readiness_status = send_heartbeat(
@@ -4023,6 +4041,28 @@ pub fn run_node_service(
             println!("NODE_SERVICE_STOP_REQUESTED=true");
             println!("NODE_SERVICE_STOPPED=true");
             return Ok(());
+        }
+
+        // Preserve previously claimed tasks and correction affinity. Only a
+        // drained ordinary dispatcher may send the no-capacity heartbeat.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if control_session_v1.is_none() && queued_claimed_tasks_v1.is_empty() {
+            let hold = crate::core::hardware::apple_admission_paused_v191(mac_held);
+            if hold != mac_held || (hold && last_idle_heartbeat.elapsed() >= Duration::from_secs(15)) {
+                let snapshot = if hold {
+                    controlled_held_heartbeat_v1(&base_heartbeat)
+                } else {
+                    base_heartbeat.clone()
+                };
+                send_heartbeat(&http, &auth_client, &mut auth, &snapshot)?;
+                last_idle_heartbeat = Instant::now();
+                mac_held = hold;
+                println!("MACOS_RESOURCE_HOLD={hold}");
+            }
+            if hold {
+                thread::sleep(Duration::from_millis(500));
+                continue;
+            }
         }
 
         // Idle dispatcher only: replay at most one encrypted exact signed
@@ -5891,6 +5931,13 @@ pub fn run_node_service(
                 continue;
             }
 
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if control_session_v1.is_none()
+                && crate::core::hardware::apple_admission_paused_v191(false)
+            {
+                // In-flight work keeps its real task IDs. Drain before holding.
+                continue;
+            }
             let refill_before_v1=if let Some((client,store))=control_session_v1.as_ref(){
                 use crate::core::node_control_v1::{LocalIntent,Mode};
                 if !controlled_local_running_v1(&stop){continue;}
@@ -6306,6 +6353,14 @@ pub fn run_node_service(
 
         clear_v1.concurrency_limit =
             operational_limit_v1;
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if queued_claimed_tasks_v1.is_empty()
+            && crate::core::hardware::apple_admission_paused_v191(mac_held)
+        {
+            clear_v1 = controlled_held_heartbeat_v1(&clear_v1);
+            mac_held = true;
+        }
 
         match send_heartbeat(
             &http,

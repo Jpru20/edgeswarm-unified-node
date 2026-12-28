@@ -768,7 +768,7 @@ pub fn verify_signed_model_registry_v171(
     )
 }
 
-fn cache_path_v171() -> PathBuf {
+pub(crate) fn cache_path_v171() -> PathBuf {
     adapters::app_data_dir()
         .join(
             "signed_model_registry_v1.json"

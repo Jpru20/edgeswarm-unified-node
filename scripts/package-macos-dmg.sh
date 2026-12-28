@@ -25,7 +25,8 @@ cleanup() {
   if [ "$MOUNTED" -eq 1 ]; then
     hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
   fi
-  rm -rf "$STAGE" "$MOUNT"
+  rm -rf "$STAGE"
+  rmdir "$MOUNT" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -60,6 +61,7 @@ if [ "$ACTUAL" != "$EXPECTED" ]; then
   exit 1
 fi
 
+"$(dirname "$0")/verify-macos-payload.sh" "$MOUNT/Swarm.app" "$APP"
 echo "DMG_PAYLOAD_RUNTIME_MATCH=PASS"
 
 hdiutil detach "$MOUNT" >/dev/null

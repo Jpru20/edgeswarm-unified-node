@@ -1,37 +1,23 @@
 use crate::core::hardware::AccelerationInfo;
-use std::process::Command;
+use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
+
+// This recommendation is a ceiling for Metal allocations, never free RAM.
+pub(crate) fn metal_limit_mib() -> Option<u64> {
+    let device = MTLCreateSystemDefaultDevice()?;
+    let limit = device.recommendedMaxWorkingSetSize() >> 20;
+    (device.hasUnifiedMemory() && limit > 0).then_some(limit)
+}
 
 pub fn detect() -> AccelerationInfo {
-    if let Ok(output) = Command::new("system_profiler").arg("SPDisplaysDataType").output() {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-
-            let device_name = text.lines().find_map(|line| {
-                line.trim()
-                    .strip_prefix("Chipset Model:")
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string)
-            });
-
-            let metal_available = text.lines().any(|line| {
-                line.trim()
-                    .strip_prefix("Metal Support:")
-                    .map(str::trim)
-                    .map(|value| !value.is_empty() && !value.eq_ignore_ascii_case("unsupported"))
-                    .unwrap_or(false)
-            });
-
-            if metal_available {
-                return AccelerationInfo {
-                    backend: "metal".into(),
-                    device_name,
-                    vram_bytes: None,
-                    available: true,
-                    detection_status: "detected".into(),
-                };
-            }
-        }
+    if let Some(device) = MTLCreateSystemDefaultDevice() {
+        let name = device.name().to_string();
+        return AccelerationInfo {
+            backend: "metal".into(),
+            device_name: (!name.trim().is_empty()).then_some(name),
+            vram_bytes: None,
+            available: true,
+            detection_status: "detected".into(),
+        };
     }
 
     AccelerationInfo {

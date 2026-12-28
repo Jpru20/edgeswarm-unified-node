@@ -8,6 +8,8 @@ mod windows;
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use macos::metal_limit_mib;
 
 #[cfg(target_os = "android")]
 mod android;

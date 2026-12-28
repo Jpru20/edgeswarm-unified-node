@@ -191,7 +191,7 @@ pub fn resolve_per_model_states(
     installation_id: &str,
     acceleration: &str,
 ) -> Result<Vec<PerModelStateV1>, String> {
-    resolve_with_evidence_v191(model_root, runtime_path, installation_id, acceleration,
+    resolve_with_evidence_v191(|| discover_models(model_root), runtime_path, installation_id, acceleration,
         crate::core::controlled_execution_v1::enabled(), |model| {
             let fp = resolve_model_fingerprint(&model.selected_model, &model.path, false)?;
             Ok((fp.sha256, fp.cache_hit))
@@ -201,7 +201,7 @@ pub fn resolve_per_model_states(
 // Keep the release and local comparison on the same certificate matcher.
 // The local comparison must never update the installed fingerprint cache.
 fn resolve_with_evidence_v191(
-    model_root: &Path,
+    inventory: impl FnOnce() -> Vec<DiscoveredModelV1>,
     runtime_path: &Path,
     installation_id: &str,
     acceleration: &str,
@@ -220,7 +220,7 @@ fn resolve_with_evidence_v191(
 
     let mut states = Vec::new();
 
-    for model in discover_models(model_root) {
+    for model in inventory() {
         let artifact_id = artifact_id(&model);
 
         let mut state = PerModelStateV1 {
@@ -424,21 +424,20 @@ impl From<&PerModelStateV1> for ModelState {
 pub fn local_comparison_v191(
     path: &Path, selected: &str, acceleration: &str,
 ) -> Result<(crate::runtime::llama_process::LlamaProcessConfig, PerModelStateV1), String> {
-    use crate::core::{identity::NodeIdentity, model_discovery::verify_single_local_v191,
+    use crate::core::{identity::NodeIdentity, model_discovery::verify_installed_v191,
         signed_model_registry::signed_model_definition_v171};
     use crate::runtime::{context_planner_v1::native_fit_floor_v1,
         llama_process::runtime_acceleration_for_config_v1};
     let root = path.parent().ok_or("missing_models_directory")?;
-    if root != adapters::app_data_dir().join("models") {
-        return Err("comparison_model_root_mismatch".into());
-    }
+    crate::core::model_discovery::require_probe_root_v191(root)?;
     let identity: NodeIdentity = serde_json::from_slice(
         &fs::read(adapters::identity_file_path()).map_err(|_| "installed_identity_unavailable")?
     ).map_err(|_| "installed_identity_invalid")?;
     if identity.installation_id.trim().is_empty() {
         return Err("installed_identity_missing".into());
     }
-    verify_single_local_v191(root, selected)?;
+    let single = !cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    let checked = verify_installed_v191(root, selected, single)?;
     let d = signed_model_definition_v171(selected).ok_or("comparison_definition_missing")?;
     let [artifact] = d.artifacts.as_slice() else { return Err("expected_one_text_model".into()); };
     if d.experimental || d.vision_capability.is_some() || d.runtime != "llama.cpp"
@@ -452,7 +451,7 @@ pub fn local_comparison_v191(
     }
     // Read both certificate formats for this isolated comparison. No control
     // scope is entered and no authority to accept assignments is conferred.
-    let mut states = resolve_with_evidence_v191(root, &cfg.executable, &identity.installation_id,
+    let mut states = resolve_with_evidence_v191(|| vec![checked], &cfg.executable, &identity.installation_id,
         acceleration, true, |m| {
             if m.selected_model != selected || m.path != path {
                 return Err("comparison_model_changed".into());

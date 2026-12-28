@@ -165,9 +165,20 @@ fn native_resource_sample_v191() {
     let mut system = sysinfo::System::new();
     system.refresh_memory();
     let ram = system.total_memory() >> 20;
-    let available = system.available_memory() >> 20;
+    let available = crate::core::hardware::available_memory_v191(&system) >> 20;
     assert!(ram > 0 && available <= ram);
     std::println!("HOST_RAM_MIB={ram} HOST_AVAILABLE_MIB={available}");
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let limit = crate::adapters::metal_limit_mib();
+        let thermal = objc2_foundation::NSProcessInfo::processInfo().thermalState();
+        std::println!("METAL_WORKING_SET_MIB={limit:?} THERMAL_STATE={thermal:?}");
+        assert_eq!(
+            hw.backend, "metal",
+            "native Metal device required for this check"
+        );
+        assert!(limit.is_some() && hw.vram_bytes.is_none());
+    }
     let modes: &[&str] = if cfg!(windows) {
         &["cpu", "cuda", "vulkan"]
     } else {

@@ -313,7 +313,10 @@ impl Dispatch {
                 println!("RESIDENT_GUARD=telemetry model={}", c.id);
                 break;
             };
-            if !b.fits(&c) {
+            let resident_mib = lanes.iter().fold(0u64, |sum, lane| {
+                sum.saturating_add(lane.spec.estimate_mib())
+            });
+            if !b.fits_after(&c, resident_mib) {
                 println!(
                     "RESIDENT_GUARD=fit model={} ram_mib={} free_mib={} temp_c={} cpus={}",
                     c.id, b.ram, b.free, b.heat, b.cpus

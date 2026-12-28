@@ -58,6 +58,7 @@ required-features = ["release-helper-common"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std","NSProcessInfo"] }
+objc2-metal = { version = "=0.3.2", default-features = false, features = ["std","MTLDevice"] }
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }
 libc = "0.2"
 
