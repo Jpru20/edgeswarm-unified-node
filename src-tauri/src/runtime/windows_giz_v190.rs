@@ -56,7 +56,7 @@ impl Card {
         Some(serde_json::json!({
             "modelId":v.id(), "quantization":v.quantization(),
             "acceleration":self.backend, "gpuName":self.name,
-            "installedRamBytes":self.installed, "dedicatedVramBytes":self.dedicated
+            "installedRamBytes":self.installed, "dedicatedVramBytes":self.dedicated, "availableVramBytes":self.available
         }))
     }
 

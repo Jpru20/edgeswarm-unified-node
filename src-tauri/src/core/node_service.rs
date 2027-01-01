@@ -1,3 +1,5 @@
+#[path="rebalance192.rs"]
+pub(crate) mod rebalance192;
 #[cfg(any(target_os="linux",windows))]
 #[path="node_service_engine_v190.rs"]
 mod engine_v190;
@@ -1045,7 +1047,60 @@ fn linux_llama_runtime_build_v174() -> u64 {
         .unwrap_or(0)
 }
 
+// Expose measured resources to the existing signed engine enrollment path.
+// The controlled signer and both local and server profile checks remain mandatory.
+fn adaptive_enrollment_v2(state: &NodeState, payload: &mut Value) {
+    if !cfg!(target_arch="x86_64") {return}
+    if env::var_os("EDGESWARM_DISABLE_ADAPTIVE_SIGNUP").is_some()
+        || env::var("EDGESWARM_LINUX_MODEL_ROLE").is_ok_and(|v|v!="auto")
+        || payload.get("linuxVerifiedLocalSha256V1").is_some(){return}
+    let ready=state.models.iter().any(|m|m.status=="ready");
+    if ready && !rebalance192::enabled(){return}
+    if !ready{
+        let path=crate::core::model_provisioning::model_root_v1();
+        match std::fs::symlink_metadata(&path){
+            Ok(m) if m.is_dir()=>{
+                let Ok(mut entries)=std::fs::read_dir(&path) else{return;};
+                if entries.any(|e|!e.is_ok_and(|f| f.file_name()==".swarm-storage-v192.lock")){return;}
+            }
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            _=>return,
+        }
+    }
+    let mut system=sysinfo::System::new();
+    system.refresh_memory();
+    let available=system.available_memory().min(state.hardware.total_memory_bytes);
+    if available==0{return}
+    let mode=if ready{"controlled"}else{"fresh"};
+    let mut report=json!({"mode":mode,"auto":true,"availableRamBytes":available});
+    if let Some(free)=payload.get("linuxFreeVramBytesV2").and_then(Value::as_u64){
+        report["freeVramBytes"]=json!(free);
+    }
+    if let Some(ram)=payload.get("linuxAvailableBytesV2").and_then(Value::as_u64){
+        report["availableRamBytes"]=json!(ram.min(available));
+    }
+    payload["adaptiveV2"]=report;
+}
+
 fn model_recommendation_payload_v1(state: &NodeState) -> Value {
+    let mut device=unbudgeted_payload192(state);
+    device["storage192"]=crate::core::model_provisioning::storage192::report().unwrap_or(Value::Null);
+    device
+}
+fn unbudgeted_payload192(state:&NodeState)->Value {
+    let mut report=device_payload192(state);
+    if report["supportsSignedEngineProfilesV190"]==true || report.get("windowsGizInferCandidateV190").is_some() {
+        adaptive_enrollment_v2(state,&mut report);
+    }else{
+        if let Some(row)=report.as_object_mut(){
+            row.remove("windowsGizInferCandidateV190");
+            row.remove("linuxFreeVramBytesV2");
+            row.remove("linuxAvailableBytesV2");
+        }
+    }
+    report
+}
+fn device_payload192(state:&NodeState)->Value {
     let ram_gb = state.hardware.total_memory_bytes as f64 / 1024.0 / 1024.0 / 1024.0;
     let backend = state.acceleration.backend.to_ascii_lowercase();
     let macos = state.platform.os.eq_ignore_ascii_case("macos");
@@ -1154,11 +1209,13 @@ fn sync_recommended_model_pack_v171(
     }
 
     if matches!(recommendation.runtime.as_str(),"zinc"|"gizinfer"){
-        #[cfg(target_os="linux")]
+        #[cfg(any(target_os="linux",windows))]
         {
             if !controlled_local_running_v1(stop){
                 return Ok(false);
             }
+            #[cfg(windows)]
+            if !crate::core::controlled_execution_v1::enabled(){return Ok(false);}
             if recommendation.should_download{
                 let registry=crate::core::signed_model_registry::
                     fetch_signed_model_registry_v171()?;
@@ -3157,6 +3214,7 @@ fn prepare_idle_model_migration_v177(
         return Err("model_migration_definition_requires_recertification".into());
     }
     registry::install_verified_model_registry_v171(fresh.clone());
+    if rebalance192::enabled(){return Ok((None,fresh));}
     let Some(target) = crate::core::execution_model::primary_certified_model(state) else {
         return Ok((None, fresh));
     };
@@ -3599,10 +3657,10 @@ pub fn run_node_service(
     let existing_model_before_sync_v171 =
         base_heartbeat.model_id.is_some();
 
-    let pack_sync_v171 =
-        sync_recommended_model_pack_v171(
-            &state,&stop,
-        );
+    let pack_sync_v171 = if rebalance192::startup(&hardware)?.is_some() ||
+        (rebalance192::enabled() && existing_model_before_sync_v171) {
+        Ok(false)
+    }else{sync_recommended_model_pack_v171(&state,&stop)};
 
     match pack_sync_v171 {
         Ok(true) => {
@@ -3787,6 +3845,11 @@ pub fn run_node_service(
         if !controlled_local_running_v1(&stop) { return Ok(()); }
     }
 
+    if control_session_v1.is_none(){
+        if let Some(model)=rebalance192::startup(&hardware)?{
+            rebalance192::restore_start(&state,&mut base_heartbeat,&model)?;
+        }
+    }
     let mut active_selected_model = base_heartbeat.model_id.clone();
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -3953,6 +4016,9 @@ pub fn run_node_service(
         .fold(0_u64, |n, b| n + u64::from(*b)) % 60;
     let registry_interval_v177 = Duration::from_secs(300 + registry_jitter_v177);
     let mut next_registry_refresh_v177 = Instant::now() + registry_interval_v177;
+    let mut idle192=Instant::now();
+    let mut last_empty192=idle192;
+    let mut next192=idle192+Duration::from_secs(900);
     let mut last_block_reason: Option<String> = None;
 
     // Claimed tasks discovered during correction redelivery are never
@@ -4800,7 +4866,63 @@ pub fn run_node_service(
             tasks_from_poll_v1(poll_v1)
         };
 
+        if !tasks_v1.is_empty(){idle192=Instant::now();}
         if tasks_v1.is_empty() {
+            // Quiescent in the normal poll loop. Never run this path inside a
+            // controlled session, a resident pool, training or company work.
+            if control_session_v1.is_none() && rebalance192::enabled()
+                && queued_claimed_tasks_v1.is_empty() && active_company_runtime_v1.is_none()
+                && !single_task_mode_v1 && !stop.load(Ordering::Acquire)
+                && _managed_llama.is_some() && llama.is_some() && active_runtime.as_deref()==Some("llama.cpp")
+                && !training_runtime_download_in_flight_v1.load(Ordering::Acquire)
+                && controlled_local_running_v1(&stop)
+            {
+                let t=Instant::now();
+                if t.duration_since(last_empty192)>Duration::from_secs(60){idle192=t;}
+                last_empty192=t;
+                if t.duration_since(idle192)>=Duration::from_secs(900) && t>=next192 {
+                    next192=t+registry_interval_v177;
+                    if let Some(prior)=active_selected_model.clone(){
+                        base_heartbeat.refresh_update_lifecycle_v1();
+                        if base_heartbeat.status=="online" {
+                            send_heartbeat(&http,&auth_client,&mut auth,&base_heartbeat)?;
+                            match rebalance192::request(&auth,&state,&public_wallet.wallet_address,
+                                                        &prior,idle192.elapsed().as_secs()){
+                                Ok(None)=>{},
+                                Err(_)=>{
+                                    // A lost withdrawal reply never authorizes switching.
+                                    send_heartbeat(&http,&auth_client,&mut auth,&base_heartbeat)?;
+                                    println!("MODEL_SWITCH_192=DEFERRED");
+                                }
+                                Ok(Some(reply))=>{
+                                    let a=rebalance192::switch(&state,&prior,&reply,&stop,
+                                                               &mut _managed_llama,&mut llama)?;
+                                    state=a.state;
+                                    base_heartbeat=a.heartbeat;
+                                    operational_limit_v1=a.limit;
+                                    active_capability=base_heartbeat.model_capability.clone();
+                                    active_runtime=base_heartbeat.runtime.clone();
+                                    runtime_acceleration=a.acceleration;
+                                    active_selected_model=Some(a.selected.clone());
+                                    _managed_llama=Some(a.runtime);
+                                    llama=Some(a.local);
+                                    poll_capabilities=base_heartbeat.capabilities.clone();
+                                    #[cfg(any(target_os="windows",target_os="macos"))]
+                                    note_retirement_activation_v177(&a.selected,&mut retirement_bookkeeping_ok_v177);
+                                    if !controlled_local_running_v1(&stop){return Ok(())}
+                                    send_heartbeat(&http,&auth_client,&mut auth,&base_heartbeat)?;
+                                    println!("MODEL_SWITCH_192_READY={}",a.selected);
+                                    idle192=Instant::now();
+                                    last_idle_heartbeat=idle192;
+                                    continue;
+                                }
+                            }
+                            last_idle_heartbeat=Instant::now();
+                        }
+                    }
+                }
+            }else{idle192=Instant::now();}
+
             if let Some((client,store))=control_session_v1.as_ref(){
                 if Instant::now()>=next_registry_refresh_v177
                     && queued_claimed_tasks_v1.is_empty()

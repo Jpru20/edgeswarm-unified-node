@@ -39,15 +39,25 @@ fn regular(p: &Path, max: u64) -> bool {
 }
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [path] = args.as_slice() else {
-        return Err("expected_one_signed_updater".into());
+    let (path, internal_msi) = match args.as_slice() {
+        [file] => (file, false),
+        [flag, file] if flag == "--internal-msi" => (file, true),
+        _ => return Err("expected_one_signed_updater".into()),
     };
     let p = Path::new(path);
     let name = p.file_name().and_then(|x| x.to_str()).ok_or("filename")?;
-    if !matches!(
+    // The internal MSI can be audited separately but never passes the updater path.
+    if internal_msi {
+        if !matches!(
+            name,
+            "EdgeSwarm Node_1.9.2_x64_en-US.msi" | "EdgeSwarm.Node_1.9.2_x64_en-US.msi"
+        ) {
+            return Err("unrecognized_internal_msi".into());
+        }
+    } else if !matches!(
         name,
-        "EdgeSwarm.Node_1.9.1_x64-setup.exe"
-            | "EdgeSwarm Node_1.9.1_x64-setup.exe"
+        "EdgeSwarm.Node_1.9.2_x64-setup.exe"
+            | "EdgeSwarm Node_1.9.2_x64-setup.exe"
             | "Swarm.app.tar.gz"
     ) {
         return Err("unrecognized_artifact".into());

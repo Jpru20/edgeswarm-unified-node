@@ -2,7 +2,10 @@ param([Parameter(Mandatory=$true)][string]$Msi,[Parameter(Mandatory=$true)][stri
 $ErrorActionPreference = 'Stop'
 if (!(Test-Path -LiteralPath $Msi)) { throw 'msi_artifact_missing' }
 $Audit = Join-Path $TargetDir 'msi-payload-audit'
-Remove-Item $Audit -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $Audit) {
+    $Audit = Join-Path $TargetDir ('msi-payload-audit-' + [guid]::NewGuid().ToString('N').Substring(0,12))
+}
+Write-Host "MSI_EXTRACTION_PATH=$Audit"
 New-Item -ItemType Directory -Path $Audit | Out-Null
 $P = Start-Process msiexec.exe -ArgumentList "/a `"$Msi`" TARGETDIR=`"$Audit`" /qn" -Wait -PassThru
 if ($P.ExitCode -ne 0) { throw "msi_extract_failed_$($P.ExitCode)" }
@@ -11,6 +14,25 @@ if ($Apps.Count -ne 1) { throw 'msi_payload_exe_missing_or_ambiguous' }
 $Payload = $Apps[0]
 # Check both exact placement and content. A helper in the wrong directory
 # cannot be used by the installer even when a recursive name search finds it.
+function Get-SwarmMsiAppHash([string]$SourceExe) {
+    # Tauri CLI 2.11.4, tauri-bundler/src/bundle.rs::patch_binary:
+    # replace the first UNK bundle token before WiX runs, then restore the EXE.
+    # Work on an in-memory copy. Require the exact complete packaged digest.
+    $bytes = [IO.File]::ReadAllBytes($SourceExe)
+    $from = '__TAURI_BUNDLE_TYPE_VAR_UNK'
+    $to = [Text.Encoding]::ASCII.GetBytes('__TAURI_BUNDLE_TYPE_VAR_MSI')
+    # One character per byte, including NUL and non-ASCII bytes, preserves offsets.
+    $offset = [Text.Encoding]::GetEncoding(28591).GetString($bytes).IndexOf($from, [StringComparison]::Ordinal)
+    if ($offset -lt 0) { throw 'msi_expected_tauri_unk_marker_missing' }
+    [Array]::Copy($to, 0, $bytes, $offset, $to.Length)
+    $digest = [Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = [BitConverter]::ToString($digest.ComputeHash($bytes)).Replace('-','')
+    } finally { $digest.Dispose() }
+    Write-Host "TAURI_MSI_MARKER_OFFSET=$offset EXPECTED_MSI_SHA256=$hash"
+    return $hash
+}
+
 $ExpectedFiles = [ordered]@{}
 foreach ($Name in @('edgeswarm-unified-node.exe','edgeswarm-node-headless.exe',
                     'edgeswarm-node-supervisor.exe','edgeswarm-updater-runner.exe')) {
@@ -24,9 +46,17 @@ foreach ($Relative in $ExpectedFiles.Keys) {
     if ($Found.Count -ne 1 -or $Found[0].FullName -ne (Join-Path $Payload.DirectoryName $Relative)) {
         throw "msi_payload_location_invalid_$Name"
     }
-    $ExpectedHash = (Get-FileHash -LiteralPath $ExpectedFiles[$Relative] -Algorithm SHA256).Hash
+    if ($Relative -eq 'edgeswarm-unified-node.exe') {
+        $ExpectedHash = Get-SwarmMsiAppHash $ExpectedFiles[$Relative]
+    } else {
+        $ExpectedHash = (Get-FileHash -LiteralPath $ExpectedFiles[$Relative] -Algorithm SHA256).Hash
+    }
     $ActualHash = (Get-FileHash -LiteralPath $Found[0].FullName -Algorithm SHA256).Hash
-    if (!$ExpectedHash -or $ActualHash -ne $ExpectedHash) { throw "msi_payload_content_mismatch_$Name" }
+    if (!$ExpectedHash -or $ActualHash -ne $ExpectedHash) {
+        Write-Host "MSI_MISMATCH=$Name EXPECTED=$ExpectedHash ACTUAL=$ActualHash"
+        throw "msi_payload_content_mismatch_$Name"
+    }
+    if ($Relative -eq 'edgeswarm-unified-node.exe') { Write-Host 'MSI_APP_EXACT_UNK_TO_MSI=PASS' }
     Write-Host "MSI_FILE_VERIFIED=$Name SHA256=$ActualHash"
 }
 $Url = [string]$env:EDGESWARM_DEFAULT_SUPABASE_URL
