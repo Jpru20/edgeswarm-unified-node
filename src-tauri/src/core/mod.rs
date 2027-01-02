@@ -14,6 +14,8 @@ pub mod certification_workload;
 pub mod desired_state;
 pub mod generation_policy;
 pub mod hardware;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod mac_memory192;
 pub mod hardware_identity;
 pub mod heartbeat;
 pub mod identity;

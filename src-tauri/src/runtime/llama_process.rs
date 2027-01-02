@@ -227,6 +227,23 @@ impl ManagedLlamaProcess {
 
         let mut command = Command::new(&config.executable);
         command.args(gemma4_thinking_args_v176(&config.model_path));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if gemma_workspace_candidate_192(config, fit_floor) {
+            let mut mem = sysinfo::System::new();
+            mem.refresh_memory();
+            let total = mem.total_memory();
+            let available = crate::core::hardware::available_memory_v191(&mem);
+            let weights = std::fs::metadata(&config.model_path)
+                .map_err(|e| e.to_string())?.len();
+            if let Some(size) = gemma_ubatch_192(total, available, weights) {
+                command.arg("--ubatch-size").arg(size.to_string());
+                println!("MAC_MEMORY_GEMMA_UBATCH={size} TOTAL_MIB={} AVAILABLE_MIB={}",
+                    total >> 20, available >> 20);
+            } else {
+                println!("MAC_MEMORY_GEMMA_UBATCH=default TOTAL_MIB={} AVAILABLE_MIB={}",
+                    total >> 20, available >> 20);
+            }
+        }
         let lfm3_args = lfm3_windows_thinking_args_v177(&config.model_path);
         if !lfm3_args.is_empty() && config.context_tokens != 0 {
             return Err("lfm3_requires_model_native_context".into());
@@ -878,5 +895,65 @@ mod gemma4_thinking_v176 {
     fn existing_models_are_unchanged() {
         assert!(gemma4_thinking_args_v176(Path::new("Qwen2.5-7B-Instruct-Q4_K_M.gguf")).is_empty());
         assert!(gemma4_thinking_args_v176(Path::new("LFM3-1.7B-Q4_K_M.gguf")).is_empty());
+    }
+}
+
+
+// Only tune temporary graph workspace for unfitted Gemma E4B text inference.
+// Leave logical batch, context, KV data types, reasoning and parallelism alone.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn gemma_workspace_candidate_192(c: &LlamaProcessConfig, fit_floor: Option<u32>) -> bool {
+    fit_floor.is_none() && c.context_tokens == 0 && c.gpu_layers != 0
+        && c.vision_projector_path.is_none() && c.lora_adapter_path.is_none()
+        && c.model_path.file_name().and_then(|s| s.to_str()) == Some("gemma-4-E4B_q4_0-it.gguf")
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn gemma_ubatch_192(total: u64, free: u64, weights: u64) -> Option<u32> {
+    const GIB: u64 = 1 << 30;
+    if total == 0 || free == 0 || free > total || weights == 0 || weights > total {
+        return None;
+    }
+    let remaining = free.saturating_sub(weights)
+        .saturating_sub(crate::core::mac_memory192::reserve(total));
+    if total <= 16 * GIB || remaining <= 3 * GIB { Some(64) } else { None }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod gemma_workspace_tests_192 {
+    use super::*;
+    #[test]
+    fn constrained_and_roomy_mac_profiles() {
+        let mib = 1_u64 << 20;
+        assert_eq!(gemma_ubatch_192(16384*mib, 9092*mib, 4917*mib), Some(64));
+        assert_eq!(gemma_ubatch_192(24576*mib, 10100*mib, 4917*mib), Some(64));
+        assert_eq!(gemma_ubatch_192(32768*mib, 22000*mib, 4917*mib), None);
+        assert_eq!(gemma_ubatch_192(0, 0, 4917*mib), None);
+        assert_eq!(gemma_ubatch_192(8192*mib, 9092*mib, 4917*mib), None);
+    }
+    #[test]
+    fn only_plain_unfitted_gemma_on_metal() {
+        let mut c = LlamaProcessConfig {
+            executable: "llama-server".into(), model_path: "gemma-4-E4B_q4_0-it.gguf".into(),
+            lora_adapter_path: None, vision_projector_path: None,
+            host: "127.0.0.1".into(), port: 25000, context_tokens: 0, threads: 8,
+            gpu_layers: 999, startup_timeout: std::time::Duration::from_secs(60),
+        };
+        assert!(gemma_workspace_candidate_192(&c, None));
+        assert!(!gemma_workspace_candidate_192(&c, Some(8192)));
+        c.gpu_layers = 0;
+        assert!(!gemma_workspace_candidate_192(&c, None));
+        c.gpu_layers = 999;
+        c.context_tokens = 4096;
+        assert!(!gemma_workspace_candidate_192(&c, None));
+        c.context_tokens = 0;
+        c.lora_adapter_path = Some("adapter".into());
+        assert!(!gemma_workspace_candidate_192(&c, None));
+        c.lora_adapter_path = None;
+        c.vision_projector_path = Some("vision".into());
+        assert!(!gemma_workspace_candidate_192(&c, None));
+        c.vision_projector_path = None;
+        c.model_path = "Qwen2.5-7B-Instruct-Q4_K_M.gguf".into();
+        assert!(!gemma_workspace_candidate_192(&c, None));
     }
 }

@@ -131,6 +131,8 @@ pub(crate) fn serve(
     let mut caps = Vec::new();
     let mut pause_started = None;
     let mut correction_birth = HashMap::new();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut mac_memory = crate::core::mac_memory192::Monitor::new();
     let result = (|| -> Result<(), String> {
         while running(stop) {
             while let Ok((id, retry)) = rx.try_recv() {
@@ -181,6 +183,10 @@ pub(crate) fn serve(
             }
             let before = pool.paused;
             local_gate(pool);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let mac_sample = mac_memory.poll();
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if mac_sample.held() { pool.paused = true; }
             if before != pool.paused {
                 dirty = true
             }
@@ -201,6 +207,8 @@ pub(crate) fn serve(
             }
             pause_started = None;
             let spare = usize::from(pool.limit()).saturating_sub(jobs.len());
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let spare = spare.min(mac_sample.spare(pool.limit(), jobs.len()));
             if spare == 0 || !fresh(renewed.elapsed(), wall, SystemTime::now(), RENEW) {
                 thread::sleep(Duration::from_millis(200));
                 continue;
@@ -227,6 +235,11 @@ pub(crate) fn serve(
                     .lanes
                     .iter_mut()
                     .all(|l| matches!(l.runtime.observed_exit_v1(), Ok(None)));
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let safe = if mac_memory.poll().held() {
+                pool.paused = true;
+                false
+            } else { safe };
             if !safe {
                 dirty = true;
             }

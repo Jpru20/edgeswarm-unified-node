@@ -46,8 +46,8 @@ fn run() -> Result<(), String> {
     let name = p.file_name().and_then(|x| x.to_str()).ok_or("filename")?;
     if !matches!(
         name,
-        "EdgeSwarm.Node_1.9.1_x64-setup.exe"
-            | "EdgeSwarm Node_1.9.1_x64-setup.exe"
+        "EdgeSwarm.Node_1.9.2_x64-setup.exe"
+            | "EdgeSwarm Node_1.9.2_x64-setup.exe"
             | "Swarm.app.tar.gz"
     ) {
         return Err("unrecognized_artifact".into());

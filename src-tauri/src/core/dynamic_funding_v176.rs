@@ -553,9 +553,13 @@ fn desktop_191_context_is_not_legacy_funding_opt_in() {
     assert!(!runtime_context_version_v191("macos", "x86_64", "1.9.1"));
     assert!(!runtime_context_version_v191("windows", "x86_64", "9.0.0"));
     assert!(!legacy_funding_metadata_version_v1("1.9.1",false));
+    assert!(runtime_context_version_v191("windows","x86_64","1.9.2"));
+    assert!(runtime_context_version_v191("macos","aarch64","1.9.2"));
+    assert!(!runtime_context_version_v191("macos","x86_64","1.9.2"));
+    assert!(!runtime_context_version_v191("windows","aarch64","1.9.2"));
 }
 fn runtime_context_version_v191(os:&str,arch:&str,version:&str)->bool{
-    if version=="1.9.1" {
+    if matches!(version,"1.9.1"|"1.9.2") {
         return matches!((os,arch),("windows","x86_64") | ("macos","aarch64"));
     }
     legacy_funding_metadata_version_v1(version,os=="macos")

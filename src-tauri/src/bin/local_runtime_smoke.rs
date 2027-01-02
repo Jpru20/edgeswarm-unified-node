@@ -39,6 +39,9 @@ fn private_port() -> Result<u16, String> {
     Err("smoke_no_private_port".into())
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use edgeswarm_unified_node_lib::core::mac_memory192::reserve;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 fn reserve(total: u64) -> u64 {
     (total / 8).max(2048 * MIB)
 }
@@ -262,6 +265,8 @@ fn main() -> Result<(), String> {
         weights.div_ceil(MIB)
     );
     room(total, start, weights)?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut monitor = edgeswarm_unified_node_lib::core::mac_memory192::Monitor::new();
     let mut tick = Instant::now();
     let mut check = || -> Result<(), String> {
         if CANCELLED.load(Ordering::Acquire) {
@@ -271,6 +276,16 @@ fn main() -> Result<(), String> {
         sys.refresh_memory();
         let now = available_memory_v191(&sys);
         low = low.min(now);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let d = monitor.sample(&sys);
+            if d.held() {
+                let reason = if d.reason == "thermal" { "smoke_thermal_pressure" }
+                             else { "smoke_memory_pressure" };
+                return Err(reason.into());
+            }
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         pressure(total, now)?;
         if tick.elapsed() >= Duration::from_secs(4) {
             println!(
@@ -385,6 +400,17 @@ fn main() -> Result<(), String> {
     let received = logs.is_ok();
     let bytes = logs.unwrap_or_default();
     let text = String::from_utf8_lossy(&bytes);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    for field in ["n_ubatch","n_batch","n_ctx","n_ctx_per_seq","n_seq_max"] {
+        let value = text.lines().filter_map(|line| {
+            let (left, right) = line.split_once('=')?;
+            if left.split_whitespace().last()? != field { return None; }
+            right.split_whitespace().next()?.parse::<u64>().ok()
+        }).last();
+        if let Some(n) = value {
+            println!("MAC_MEMORY_RUNTIME {field}={n}");
+        }
+    }
     let gpu = offload(&text, &prior.acceleration);
     if gpu.is_none() && prior.acceleration != "cpu" {
         // Report only counters, never child log lines, prompts, files or identifiers.

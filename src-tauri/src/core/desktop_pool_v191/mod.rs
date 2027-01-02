@@ -276,7 +276,7 @@ impl Dispatch {
             || h.runtime.as_deref() != Some("llama.cpp")
             || h.metadata.runtime_sha256.is_none()
             || h.platform != std::env::consts::OS
-            || h.app_version != "1.9.1"
+            || h.app_version != "1.9.2"
             || h.hardware_id != state.hardware_identity.hardware_id
             || crate::core::controlled_execution_v1::enabled()
             || h.metadata.company_model_v1.ready

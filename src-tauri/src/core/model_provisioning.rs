@@ -415,7 +415,7 @@ impl DownloadGuardV1 {
     }
 }
 
-fn copy_guarded_v1(input:&mut File,out:&mut File,guard:&DownloadGuardV1)
+fn copy_guarded_v1(root:&Path,input:&mut File,out:&mut File,guard:&DownloadGuardV1)
     ->Result<(),String>{
     let mut buffer=vec![0u8;1024*1024];
     loop{
@@ -423,6 +423,7 @@ fn copy_guarded_v1(input:&mut File,out:&mut File,guard:&DownloadGuardV1)
         let n=input.read(&mut buffer).map_err(|e|e.to_string())?;
         guard.check()?;
         if n==0{return Ok(());}
+        storage192::check_write(root,n as u64)?;
         out.write_all(&buffer[..n]).map_err(|e|e.to_string())?;
     }
 }
@@ -483,6 +484,9 @@ fn download_range_part_v1(
                 }
                 let take = n.min((target - written) as usize);
                 guard.check()?;
+                if written%(16<<20)<take as u64||written==existing{
+                    storage192::check_write(path.parent().ok_or("storage192_part")?,64<<20)?;
+                }
                 out.write_all(&buffer[..take])
                     .map_err(|e| format!("model_range_write_failed:{e}"))?;
                 written += take as u64;
@@ -535,11 +539,11 @@ fn assemble_verified_model_v1(
         File::create(&assembly).map_err(|e| format!("model_assembly_create_failed:{e}"))?;
     if prefix.is_file() {
         let mut input = File::open(prefix).map_err(|e| format!("model_prefix_open_failed:{e}"))?;
-        copy_guarded_v1(&mut input, &mut out, guard).map_err(|e| format!("model_prefix_copy_failed:{e}"))?;
+        copy_guarded_v1(root,&mut input, &mut out, guard).map_err(|e| format!("model_prefix_copy_failed:{e}"))?;
     }
     for part in parts {
         let mut input = File::open(part).map_err(|e| format!("model_part_open_failed:{e}"))?;
-        copy_guarded_v1(&mut input, &mut out, guard).map_err(|e| format!("model_part_copy_failed:{e}"))?;
+        copy_guarded_v1(root,&mut input, &mut out, guard).map_err(|e| format!("model_part_copy_failed:{e}"))?;
     }
     out.flush()
         .map_err(|e| format!("model_assembly_flush_failed:{e}"))?;
@@ -597,15 +601,6 @@ fn assemble_verified_model_v1(
     Ok(final_path)
 }
 
-fn download_artifact_v1(
-    client: &Client,
-    root: &Path,
-    artifact: &ModelArtifactV1,
-    guard: &DownloadGuardV1,
-) -> Result<PathBuf, String> {
-    download_sized_artifact_v190(client,root,artifact,guard,None)
-}
-
 fn download_sized_artifact_v190(
     client:&Client,root:&Path,artifact:&ModelArtifactV1,
     guard:&DownloadGuardV1,expected_bytes:Option<u64>,
@@ -629,6 +624,9 @@ fn download_sized_artifact_v190(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound
     );
 
+    if root.join(&artifact.filename).try_exists().map_err(|e|e.to_string())?{
+        return Err("storage192_artifact_conflict".into())
+    }
     let prefix = root.join(format!("{}.download", artifact.filename));
     let manifest = root.join(format!("{}.download.sha256", artifact.filename));
     let assembly = root.join(format!("{}.download.assembled", artifact.filename));
@@ -656,6 +654,7 @@ fn download_sized_artifact_v190(
     if expected_bytes.is_some_and(|expected|expected!=total){
         return Err("signed_artifact_remote_size_mismatch".into());
     }
+    storage192::check_write(root,total.checked_mul(2).ok_or("storage192_overflow")?)?;
     let required = total.checked_mul(2)
         .and_then(|n| n.checked_add(1024*1024*1024))
         .ok_or("model_download_disk_budget_overflow")?;
@@ -740,6 +739,7 @@ fn download_sized_artifact_v190(
 
     guard.check()?;
     let ordered = parts.into_iter().map(|(p, _, _)| p).collect::<Vec<_>>();
+    storage192::check_write(root,total)?;
     let installed = assemble_verified_model_v1(
         root,
         artifact,
@@ -749,7 +749,7 @@ fn download_sized_artifact_v190(
         started,
         session_start,
         guard,
-    )?;
+    ).inspect_err(|_|{let _=fs::remove_file(&assembly);})?;
     let _ = fs::remove_file(&manifest);
     #[cfg(target_os = "windows")]
     if newly_managed && !guard.controlled() {
@@ -916,6 +916,7 @@ pub(crate) fn stage_idle_model_pack_v1(
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .build().map_err(|e|e.to_string())?;
+    let budget=storage192::batch(&root,&http,&recommendation.files,true,recommendation.should_download,&guard)?;
     let mut paths=Vec::new();
     for artifact in &recommendation.files{
         guard.check()?;
@@ -938,7 +939,7 @@ pub(crate) fn stage_idle_model_pack_v1(
                 return Err("idle_stage_entry_invalid".into());
             }
         }
-        paths.push(download_artifact_v1(&http,&dir,artifact,&guard)?);
+        paths.push(download_sized_artifact_v190(&http,&dir,artifact,&guard,Some(budget.expected(artifact)?))?);
     }
     guard.check()?;
     Ok(StagedModelPackV1{root,recommendation,paths})
@@ -1025,10 +1026,12 @@ pub fn provision_recommendation_v1(
         .build()
         .map_err(|e| format!("model_download_client_failed:{e}"))?;
 
+    let guard=DownloadGuardV1::default();
+    let budget=storage192::batch(&root,&client,&recommendation.files,false,true,&guard)?;
     let mut paths = Vec::new();
 
     for artifact in &recommendation.files {
-        paths.push(download_artifact_v1(&client,&root,artifact,&DownloadGuardV1::default())?);
+        paths.push(download_sized_artifact_v190(&client,&root,artifact,&guard,Some(budget.expected(artifact)?))?);
     }
 
     Ok(paths)
@@ -1355,6 +1358,7 @@ pub(crate) fn stage_engine_pack_v190(
             largest=largest.max(f.bytes);
         }
     }
+    let _budget=storage192::engine(pack,missing,largest)?;
     if missing>0{
         let required=missing.checked_add(largest)
             .and_then(|v|v.checked_add(1024*1024*1024))
@@ -1416,6 +1420,8 @@ pub(crate) fn stage_engine_pack_v190(
         fs::set_permissions(&source,fs::Permissions::from_mode(
             if f.executable{0o500}else{0o400})).map_err(|e|e.to_string())?;
         fs::hard_link(&source,&dest).map_err(|_|"engine_publish_no_replace_failed")?;
+        // Only drop the just-published duplicate staging name.
+        fs::remove_file(&source).map_err(|_|"storage192_engine_staging_cleanup")?;
     }
     guard.check()?;
     approved_engine_profile_v190(rec,registry)?;
@@ -1484,3 +1490,6 @@ fn level_four_pack_binds_both_exact_artifacts_v191() {
     rec.files[1].model_id=rec.files[0].model_id.clone();
     assert!(bind_signed_recommendation_v1(&mut rec,&defs,32<<30).is_err());
 }
+
+#[path="storage192.rs"]
+pub(crate) mod storage192;

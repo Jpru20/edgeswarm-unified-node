@@ -1,3 +1,5 @@
+#[path="rebalance192.rs"]
+pub(crate) mod rebalance192;
 #[cfg(any(target_os="linux",windows))]
 #[path="node_service_engine_v190.rs"]
 mod engine_v190;
@@ -1059,6 +1061,11 @@ fn linux_llama_runtime_build_v174() -> u64 {
 }
 
 fn model_recommendation_payload_v1(state: &NodeState) -> Value {
+    let mut device=unbudgeted_payload192(state);
+    device["storage192"]=crate::core::model_provisioning::storage192::report().unwrap_or(Value::Null);
+    device
+}
+fn unbudgeted_payload192(state:&NodeState)->Value {
     let ram_gb = state.hardware.total_memory_bytes as f64 / 1024.0 / 1024.0 / 1024.0;
     let backend = state.acceleration.backend.to_ascii_lowercase();
     let macos = state.platform.os.eq_ignore_ascii_case("macos");
@@ -3170,6 +3177,7 @@ fn prepare_idle_model_migration_v177(
         return Err("model_migration_definition_requires_recertification".into());
     }
     registry::install_verified_model_registry_v171(fresh.clone());
+    if rebalance192::enabled(){return Ok((None,fresh));}
     let Some(target) = crate::core::execution_model::primary_certified_model(state) else {
         return Ok((None, fresh));
     };
@@ -3612,10 +3620,10 @@ pub fn run_node_service(
     let existing_model_before_sync_v171 =
         base_heartbeat.model_id.is_some();
 
-    let pack_sync_v171 =
-        sync_recommended_model_pack_v171(
-            &state,&stop,
-        );
+    let pack_sync_v171 = if rebalance192::startup(&hardware)?.is_some() ||
+        (rebalance192::enabled() && existing_model_before_sync_v171) {
+        Ok(false)
+    }else{sync_recommended_model_pack_v171(&state,&stop)};
 
     match pack_sync_v171 {
         Ok(true) => {
@@ -3800,6 +3808,11 @@ pub fn run_node_service(
         if !controlled_local_running_v1(&stop) { return Ok(()); }
     }
 
+    if control_session_v1.is_none(){
+        if let Some(model)=rebalance192::startup(&hardware)?{
+            rebalance192::restore_start(&state,&mut base_heartbeat,&model)?;
+        }
+    }
     let mut active_selected_model = base_heartbeat.model_id.clone();
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -3937,8 +3950,10 @@ pub fn run_node_service(
             &http,&auth_client,&mut auth,&base_heartbeat,&stop)?;
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut mac_pressure_192 = crate::core::mac_memory192::Monitor::new();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let mut mac_held = control_session_v1.is_none()
-        && crate::core::hardware::apple_admission_paused_v191(false);
+        && mac_pressure_192.poll().held();
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     let mac_held = false;
     let initial_heartbeat_v1=if control_session_v1.is_some() || mac_held {
@@ -3971,6 +3986,9 @@ pub fn run_node_service(
         .fold(0_u64, |n, b| n + u64::from(*b)) % 60;
     let registry_interval_v177 = Duration::from_secs(300 + registry_jitter_v177);
     let mut next_registry_refresh_v177 = Instant::now() + registry_interval_v177;
+    let mut idle192=Instant::now();
+    let mut last_empty192=idle192;
+    let mut next192=idle192+Duration::from_secs(900);
     let mut last_block_reason: Option<String> = None;
 
     // Claimed tasks discovered during correction redelivery are never
@@ -4047,7 +4065,7 @@ pub fn run_node_service(
         // drained ordinary dispatcher may send the no-capacity heartbeat.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if control_session_v1.is_none() && queued_claimed_tasks_v1.is_empty() {
-            let hold = crate::core::hardware::apple_admission_paused_v191(mac_held);
+            let hold = mac_pressure_192.poll().held();
             if hold != mac_held || (hold && last_idle_heartbeat.elapsed() >= Duration::from_secs(15)) {
                 let snapshot = if hold {
                     controlled_held_heartbeat_v1(&base_heartbeat)
@@ -4748,13 +4766,24 @@ pub fn run_node_service(
                 .drain(0..take_v1)
                 .collect::<Vec<_>>()
         } else {
+            // Fresh polls only. Never repartition or discard already claimed tasks.
+            let request_limit_192 = operational_limit_v1;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let request_limit_192 = {
+                let allowed = mac_pressure_192.poll().slots(operational_limit_v1);
+                if allowed == 0 {
+                    thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                allowed.min(request_limit_192)
+            };
             let poll_v1 = match poll_once_with_limit_worker_v1(
                 &http,
                 &auth_client,
                 &mut auth,
                 &hardware,
                 &poll_capabilities,
-                operational_limit_v1,
+                request_limit_192,
             ) {
                 Ok(poll_v1) => poll_v1,
 
@@ -4840,7 +4869,63 @@ pub fn run_node_service(
             tasks_from_poll_v1(poll_v1)
         };
 
+        if !tasks_v1.is_empty(){idle192=Instant::now();}
         if tasks_v1.is_empty() {
+            // Quiescent in the normal poll loop. Never run this path inside a
+            // controlled session, a resident pool, training or company work.
+            if control_session_v1.is_none() && rebalance192::enabled()
+                && queued_claimed_tasks_v1.is_empty() && active_company_runtime_v1.is_none()
+                && !single_task_mode_v1 && !stop.load(Ordering::Acquire)
+                && _managed_llama.is_some() && llama.is_some() && active_runtime.as_deref()==Some("llama.cpp")
+                && !training_runtime_download_in_flight_v1.load(Ordering::Acquire)
+                && controlled_local_running_v1(&stop)
+            {
+                let t=Instant::now();
+                if t.duration_since(last_empty192)>Duration::from_secs(60){idle192=t;}
+                last_empty192=t;
+                if t.duration_since(idle192)>=Duration::from_secs(900) && t>=next192 {
+                    next192=t+registry_interval_v177;
+                    if let Some(prior)=active_selected_model.clone(){
+                        base_heartbeat.refresh_update_lifecycle_v1();
+                        if base_heartbeat.status=="online" {
+                            send_heartbeat(&http,&auth_client,&mut auth,&base_heartbeat)?;
+                            match rebalance192::request(&auth,&state,&public_wallet.wallet_address,
+                                                        &prior,idle192.elapsed().as_secs()){
+                                Ok(None)=>{},
+                                Err(_)=>{
+                                    // A lost withdrawal reply never authorizes switching.
+                                    send_heartbeat(&http,&auth_client,&mut auth,&base_heartbeat)?;
+                                    println!("MODEL_SWITCH_192=DEFERRED");
+                                }
+                                Ok(Some(reply))=>{
+                                    let a=rebalance192::switch(&state,&prior,&reply,&stop,
+                                                               &mut _managed_llama,&mut llama)?;
+                                    state=a.state;
+                                    base_heartbeat=a.heartbeat;
+                                    operational_limit_v1=a.limit;
+                                    active_capability=base_heartbeat.model_capability.clone();
+                                    active_runtime=base_heartbeat.runtime.clone();
+                                    runtime_acceleration=a.acceleration;
+                                    active_selected_model=Some(a.selected.clone());
+                                    _managed_llama=Some(a.runtime);
+                                    llama=Some(a.local);
+                                    poll_capabilities=base_heartbeat.capabilities.clone();
+                                    #[cfg(any(target_os="windows",target_os="macos"))]
+                                    note_retirement_activation_v177(&a.selected,&mut retirement_bookkeeping_ok_v177);
+                                    if !controlled_local_running_v1(&stop){return Ok(())}
+                                    send_heartbeat(&http,&auth_client,&mut auth,&base_heartbeat)?;
+                                    println!("MODEL_SWITCH_192_READY={}",a.selected);
+                                    idle192=Instant::now();
+                                    last_idle_heartbeat=idle192;
+                                    continue;
+                                }
+                            }
+                            last_idle_heartbeat=Instant::now();
+                        }
+                    }
+                }
+            }else{idle192=Instant::now();}
+
             if let Some((client,store))=control_session_v1.as_ref(){
                 if Instant::now()>=next_registry_refresh_v177
                     && queued_claimed_tasks_v1.is_empty()
@@ -5579,8 +5664,25 @@ pub fn run_node_service(
                         return Err("task_worker_completion_channel_closed".into()),
                 }
             }else{
-                Some(completion_rx_v1.recv()
-                    .map_err(|_|"task_worker_completion_channel_closed".to_string())?)
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    loop {
+                        match completion_rx_v1.recv_timeout(Duration::from_secs(1)) {
+                            Ok(done) => break Some(done),
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                // Only admissions change. Preserve in-flight IDs and results.
+                                mac_pressure_192.poll();
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) =>
+                                return Err("task_worker_completion_channel_closed".into()),
+                        }
+                    }
+                }
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                {
+                    Some(completion_rx_v1.recv()
+                        .map_err(|_|"task_worker_completion_channel_closed".to_string())?)
+                }
             };
             if let Some((completed_task_id_v1,completed_outcome_v1))=completion{
             #[cfg(any(target_os="linux",windows))]
@@ -5640,6 +5742,12 @@ pub fn run_node_service(
                         "CORRECTION_REDELIVERY_ATTEMPT={attempt_v1}"
                     );
 
+                    // A correction poll may claim unrelated work, so it must also fit.
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    if mac_pressure_192.poll().spare(operational_limit_v1, active_worker_ids_v1.len()) == 0 {
+                        println!("MACOS_RESOURCE_CORRECTION_POLL_HELD=true");
+                        break;
+                    }
                     match poll_once_with_limit_worker_v1(
                         &http,
                         &auth_client,
@@ -5932,9 +6040,10 @@ pub fn run_node_service(
             }
 
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            if control_session_v1.is_none()
-                && crate::core::hardware::apple_admission_paused_v191(false)
-            {
+            let free_slots_v1 = mac_pressure_192.poll()
+                .spare(operational_limit_v1, active_worker_ids_v1.len()).min(free_slots_v1);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if free_slots_v1 == 0 {
                 // In-flight work keeps its real task IDs. Drain before holding.
                 continue;
             }
@@ -6356,7 +6465,7 @@ pub fn run_node_service(
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if queued_claimed_tasks_v1.is_empty()
-            && crate::core::hardware::apple_admission_paused_v191(mac_held)
+            && mac_pressure_192.poll().held()
         {
             clear_v1 = controlled_held_heartbeat_v1(&clear_v1);
             mac_held = true;

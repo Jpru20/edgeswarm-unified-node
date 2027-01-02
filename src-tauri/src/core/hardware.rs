@@ -99,32 +99,18 @@ fn apple_active_pages_are_not_all_spare_ram() {
 // can continue at fair, but holds fresh work on serious/critical heat or
 // low RAM. A missing sample cannot clear an existing hold.
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
-fn apple_hold(total: u64, headroom: u64, hot: bool, held: bool) -> bool {
+pub(super) fn apple_hold(total: u64, headroom: u64, hot: bool, held: bool) -> bool {
     if hot {
         return true;
     }
     if total == 0 || headroom > total {
         return held;
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let reserve = super::mac_memory192::reserve(total);
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     let reserve = (total / 8).max(2048 << 20);
     headroom < reserve + if held { 512 << 20 } else { 0 }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn apple_admission_paused_v191(held: bool) -> bool {
-    use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState as Thermal};
-    let mut system = System::new();
-    system.refresh_memory();
-    let thermal = NSProcessInfo::processInfo().thermalState();
-    let hot = thermal == Thermal::Serious || thermal == Thermal::Critical;
-    let total = system.total_memory();
-    let valid = system.used_memory() > 0 && system.available_memory() <= total;
-    apple_hold(
-        if valid { total } else { 0 },
-        available_memory_v191(&system),
-        hot,
-        held,
-    )
 }
 
 #[test]

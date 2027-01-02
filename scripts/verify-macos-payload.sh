@@ -15,7 +15,7 @@ done
 plist="$app/Contents/Info.plist"
 [[ -f "$plist" && ! -L "$plist" ]] || reject invalid_info_plist
 version="$(awk -F'"' '/^version = "/ {print $2; exit}' "$root/src-tauri/Cargo.toml")"
-[[ "$version" == 1.9.1 ]] || reject version
+[[ "$version" == 1.9.2 ]] || reject version
 [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" == "$version" ]] || reject version
 [[ "$(plutil -extract CFBundleIdentifier raw -o - "$plist")" == com.edgeswarm.node ]] || reject identifier
 [[ "$(plutil -extract CFBundleExecutable raw -o - "$plist")" == edgeswarm-unified-node ]] || reject executable
